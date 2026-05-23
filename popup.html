@@ -1,0 +1,566 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';">
+  <title>Mitraphix Type Recovery</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --primary: #0F172A;
+      --accent: #2563EB;
+      --accent-light: #EFF6FF;
+      --bg: #F8FAFC;
+      --card-bg: #FFFFFF;
+      --border: #E2E8F0;
+      --border-hover: #CBD5E1;
+      --text-main: #1E293B;
+      --text-muted: #64748B;
+      --text-xs: #94A3B8;
+      --success: #10B981;
+      --danger: #EF4444;
+      --danger-bg: #FEF2F2;
+      --danger-border: #FECACA;
+      --warning: #F59E0B;
+      --warning-bg: #FEF3C7;
+      --shadow-sm: 0 1px 2px rgba(0,0,0,0.04);
+      --shadow-md: 0 4px 12px -2px rgba(0,0,0,0.08);
+      --shadow-lg: 0 8px 24px -4px rgba(0,0,0,0.10);
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --radius-lg: 10px;
+      --transition: 0.18s ease;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --primary: #F8FAFC;
+        --bg: #0F172A;
+        --card-bg: #1E293B;
+        --border: #334155;
+        --border-hover: #475569;
+        --text-main: #F1F5F9;
+        --text-muted: #94A3B8;
+        --text-xs: #64748B;
+        --accent-light: #1E3A5F;
+        --danger-bg: #450A0A;
+        --danger-border: #7F1D1D;
+        --warning-bg: #451A03;
+      }
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      width: 400px;
+      min-height: 120px;
+      background: var(--bg);
+      color: var(--text-main);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .header {
+      background: var(--card-bg);
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .header-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+
+    .header-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-icon img {
+      width: 28px;
+      height: 28px;
+      object-fit: contain;
+    }
+
+    .header-text h2 {
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.5px;
+      color: var(--primary);
+      text-transform: uppercase;
+      line-height: 1.2;
+    }
+
+    .header-text p {
+      font-size: 10px;
+      color: var(--text-muted);
+      font-weight: 500;
+      margin-top: 1px;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .count-badge {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--accent-light);
+      border: 1px solid #BFDBFE;
+      border-radius: 20px;
+      padding: 2px 8px;
+      display: none;
+    }
+
+    .count-badge.visible { display: inline-block; }
+
+    .settings-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all var(--transition);
+    }
+
+    .settings-btn:hover {
+      background: var(--border);
+      color: var(--text-main);
+    }
+
+    .settings-btn svg { width: 14px; height: 14px; }
+
+    .wipe-btn {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      color: var(--danger);
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      transition: all var(--transition);
+      box-shadow: var(--shadow-sm);
+      font-family: inherit;
+    }
+
+    .wipe-btn:hover {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      box-shadow: var(--shadow-md);
+    }
+
+    .wipe-btn:focus-visible {
+      outline: 2px solid var(--danger);
+      outline-offset: 2px;
+    }
+
+    .wipe-btn svg { width: 12px; height: 12px; flex-shrink: 0; }
+
+    .search-container {
+      position: relative;
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 10px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--text-xs);
+      pointer-events: none;
+    }
+
+    .search-icon svg { width: 14px; height: 14px; }
+
+    #searchInput {
+      width: 100%;
+      padding: 8px 10px 8px 34px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--bg);
+      color: var(--text-main);
+      font-size: 12px;
+      font-family: inherit;
+    }
+
+    #searchInput:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-light);
+    }
+
+    #searchInput::placeholder {
+      color: var(--text-xs);
+    }
+
+    .container {
+      padding: 12px;
+      max-height: 420px;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+
+    .loading-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 40px 20px;
+      gap: 12px;
+      color: var(--text-muted);
+    }
+
+    .spinner {
+      width: 22px;
+      height: 22px;
+      border: 2.5px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .empty-state {
+      text-align: center;
+      padding: 36px 20px;
+      color: var(--text-muted);
+    }
+
+    .empty-icon {
+      width: 44px;
+      height: 44px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0 auto 14px;
+    }
+
+    .empty-icon svg { width: 20px; height: 20px; color: var(--text-xs); }
+
+    .empty-state h3 {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text-main);
+      margin-bottom: 6px;
+    }
+
+    .empty-state p {
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.6;
+    }
+
+    .error-state {
+      text-align: center;
+      padding: 30px 20px;
+      color: var(--danger);
+      font-size: 12px;
+    }
+
+    .item {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 12px;
+      margin-bottom: 10px;
+      transition: all var(--transition);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .item:last-child { margin-bottom: 0; }
+
+    .item:hover {
+      border-color: var(--border-hover);
+      box-shadow: var(--shadow-md);
+      transform: translateY(-1px);
+    }
+
+    .item-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      margin-bottom: 6px;
+      gap: 8px;
+    }
+
+    .domain {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      word-break: break-all;
+      line-height: 1.4;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .domain svg { flex-shrink: 0; }
+
+    .item-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .time {
+      font-size: 10px;
+      color: var(--text-xs);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .item-text {
+      font-size: 12.5px;
+      color: var(--text-main);
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 72px;
+      overflow: hidden;
+    }
+
+    .item-text mark {
+      background: #FEF08A;
+      color: #854D0E;
+      padding: 0 2px;
+      border-radius: 2px;
+    }
+
+    .item-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+
+    .btn-copy, .btn-delete, .btn-edit {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 5px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      transition: all var(--transition);
+      font-family: inherit;
+      background: var(--bg);
+      color: var(--text-muted);
+    }
+
+    .btn-copy svg, .btn-delete svg, .btn-edit svg { width: 12px; height: 12px; }
+
+    .btn-copy:hover {
+      background: var(--accent-light);
+      border-color: #BFDBFE;
+      color: var(--accent);
+    }
+
+    .btn-copy:focus-visible, .btn-delete:focus-visible, .btn-edit:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .btn-copy.copied {
+      background: #ECFDF5;
+      border-color: #A7F3D0;
+      color: var(--success);
+    }
+
+    .btn-edit:hover {
+      background: var(--warning-bg);
+      border-color: #FCD34D;
+      color: var(--warning);
+    }
+
+    .btn-delete {
+      margin-left: auto;
+    }
+
+    .btn-delete:hover {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    .footer {
+      padding: 8px 16px;
+      border-top: 1px solid var(--border);
+      background: var(--card-bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .footer-text {
+      font-size: 10px;
+      color: var(--text-xs);
+      font-weight: 500;
+      letter-spacing: 0.3px;
+    }
+
+    .container::-webkit-scrollbar { width: 5px; }
+    .container::-webkit-scrollbar-track { background: transparent; }
+    .container::-webkit-scrollbar-thumb { background: var(--border-hover); border-radius: 10px; }
+    .container::-webkit-scrollbar-thumb:hover { background: var(--text-xs); }
+
+    .confirm-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(15,23,42,0.45);
+      z-index: 200;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      animation: fadeIn 0.15s ease;
+    }
+
+    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+
+    .confirm-box {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 20px 18px 16px;
+      width: 280px;
+      box-shadow: var(--shadow-lg);
+      animation: slideUp 0.15s ease;
+    }
+
+    @keyframes slideUp { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+    .confirm-box h3 {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text-main);
+      margin-bottom: 6px;
+    }
+
+    .confirm-box p {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 16px;
+      line-height: 1.5;
+    }
+
+    .confirm-actions {
+      display: flex;
+      gap: 8px;
+      justify-content: flex-end;
+    }
+
+    .btn-cancel, .btn-confirm-wipe {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 14px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      border: 1px solid var(--border);
+      font-family: inherit;
+      transition: all var(--transition);
+    }
+
+    .btn-cancel {
+      background: var(--bg);
+      color: var(--text-muted);
+    }
+
+    .btn-cancel:hover { background: var(--border); color: var(--text-main); }
+
+    .btn-confirm-wipe {
+      background: var(--danger);
+      color: #fff;
+      border-color: var(--danger);
+    }
+
+    .btn-confirm-wipe:hover { background: #DC2626; border-color: #DC2626; }
+  </style>
+</head>
+<body>
+
+  <div class="header">
+    <div class="header-top">
+      <div class="header-brand">
+        <div class="brand-icon">
+          <img src="icon.png" alt="Mitraphix">
+        </div>
+        <div class="header-text">
+          <h2>Mitraphix</h2>
+          <p>Type Recovery</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span class="count-badge" id="countBadge" aria-live="polite"></span>
+        <button class="settings-btn" id="btnSettings" title="Settings" aria-label="Open settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+        <button class="wipe-btn" id="btnClear" title="Clear all saved data" aria-label="Wipe all saved text">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 6 5 6 21 6"></polyline>
+            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+          </svg>
+          Wipe
+        </button>
+      </div>
+    </div>
+    <div class="search-container">
+      <span class="search-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+      </span>
+      <input type="text" id="searchInput" placeholder="Search saved text..." aria-label="Search saved text">
+    </div>
+  </div>
+
+  <div class="container" id="recoveryList" role="list" aria-label="Recovered text entries"></div>
+
+  <div class="footer">
+    <span class="footer-text">Mitraphix Type Recovery &nbsp;·&nbsp; v1.2.0</span>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

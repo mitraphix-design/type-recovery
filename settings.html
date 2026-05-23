@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';">
+  <title>Settings - Mitraphix Type Recovery</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    
+    :root {
+      --primary: #0F172A;
+      --accent: #2563EB;
+      --accent-light: #EFF6FF;
+      --bg: #F8FAFC;
+      --card-bg: #FFFFFF;
+      --border: #E2E8F0;
+      --border-hover: #CBD5E1;
+      --text-main: #1E293B;
+      --text-muted: #64748B;
+      --text-xs: #94A3B8;
+      --success: #10B981;
+      --danger: #EF4444;
+      --shadow-sm: 0 1px 2px rgba(0,0,0,0.04);
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --transition: 0.18s ease;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --primary: #F8FAFC;
+        --bg: #0F172A;
+        --card-bg: #1E293B;
+        --border: #334155;
+        --border-hover: #475569;
+        --text-main: #F1F5F9;
+        --text-muted: #94A3B8;
+        --text-xs: #64748B;
+        --accent-light: #1E3A5F;
+      }
+    }
+    
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text-main);
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    .main-container {
+      max-width: 800px;
+      margin: 20px auto;
+      padding: 0 20px;
+    }
+    
+    .header {
+      background: var(--card-bg);
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-radius: var(--radius-md) var(--radius-md) 0 0;
+    }
+    .header-brand { display: flex; align-items: center; gap: 10px; }
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-icon img {
+      width: 28px;
+      height: 28px;
+      object-fit: contain;
+    }
+
+    .header-text h2 {
+      font-size: 14px;
+      font-weight: 800;
+      letter-spacing: 0.5px;
+      color: var(--primary);
+      text-transform: uppercase;
+      line-height: 1.2;
+    }
+
+    .header-text p {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 500;
+      margin-top: 1px;
+    }
+    .version { font-size: 10px; color: var(--text-xs); }
+    
+    .tabs {
+      display: flex;
+      background: var(--card-bg);
+      border-bottom: 1px solid var(--border);
+      padding: 0 16px;
+    }
+    .tab {
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: none;
+      border: none;
+      border-bottom: 3px solid transparent;
+      cursor: pointer;
+      transition: all var(--transition);
+      margin-bottom: -1px;
+    }
+    .tab:hover { color: var(--text-main); }
+    .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+    
+    .container { 
+      padding: 20px;
+      background: var(--card-bg);
+      border-radius: 0 0 var(--radius-md) var(--radius-md);
+    }
+    .pane { display: none; }
+    .pane.active { display: block; }
+    
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .stat {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      text-align: center;
+    }
+    .stat-val { font-size: 24px; font-weight: 700; color: var(--accent); }
+    .stat-lbl { font-size: 12px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-top: 4px; }
+    
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      margin-bottom: 12px;
+    }
+    .row-label { font-size: 14px; font-weight: 600; color: var(--text-main); margin-bottom: 8px; flex-basis: 100%;}
+    @media (min-width: 640px) {
+      .row-label { flex-basis: auto; margin-bottom: 0; }
+    }
+
+    .row-right { display: flex; align-items: center; gap: 12px; }
+    
+    .toggle {
+      position: relative;
+      width: 40px;
+      height: 22px;
+      flex-shrink: 0;
+    }
+    .toggle input { opacity: 0; width: 0; height: 0; }
+    .toggle-slider {
+      position: absolute;
+      inset: 0;
+      background: var(--border);
+      border-radius: 22px;
+      cursor: pointer;
+      transition: var(--transition);
+    }
+    .toggle-slider::before {
+      content: '';
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      left: 3px;
+      top: 3px;
+      background: white;
+      border-radius: 50%;
+      transition: var(--transition);
+    }
+    .toggle input:checked + .toggle-slider { background: var(--accent); }
+    .toggle input:checked + .toggle-slider::before { transform: translateX(18px); }
+    
+    select, input[type="number"] {
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--card-bg);
+      color: var(--text-main);
+      font-size: 14px;
+      font-family: inherit;
+    }
+    input[type="number"] { width: 80px; text-align: center; }
+    
+    textarea {
+      width: 100%;
+      min-height: 120px;
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--bg);
+      color: var(--text-main);
+      font-size: 14px;
+      font-family: monospace;
+      resize: vertical;
+      line-height: 1.6;
+    }
+    textarea::placeholder { color: var(--text-xs); }
+    
+    .btns { display: flex; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+    .btn {
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      font-family: inherit;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      transition: var(--transition);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      color: var(--text-main);
+    }
+    .btn svg { width: 16px; height: 16px; }
+    .btn-primary { background: var(--accent); color: white; border-color: var(--accent); }
+    .btn-primary:hover { background: #1D4ED8; }
+    .btn-danger { color: var(--danger); border-color: var(--danger); }
+    .btn-danger:hover { background: #FEF2F2; }
+    
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%) translateY(80px);
+      background: var(--text-main);
+      color: var(--bg);
+      padding: 12px 20px;
+      border-radius: var(--radius-md);
+      font-size: 14px;
+      font-weight: 500;
+      opacity: 0;
+      transition: all 0.3s cubic-bezier(0.25, 0.8, 0.25, 1);
+      z-index: 9999;
+    }
+    .toast.show { transform: translateX(-50%) translateY(0); opacity: 1; }
+    .toast.success { background: var(--success); }
+    .toast.error { background: var(--danger); }
+    
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<div class="main-container">
+  <div class="header">
+    <div class="header-brand">
+      <div class="brand-icon"><img src="icon.png" alt="Mitraphix"></div>
+      <div class="header-text">
+        <h2>Settings</h2>
+        <p>Mitraphix Type Recovery <span class="version">v1.2.0</span></p>
+      </div>
+    </div>
+  </div>
+  
+  <div class="tabs">
+    <button class="tab active" data-target="general">General</button>
+    <button class="tab" data-target="storage">Storage</button>
+    <button class="tab" data-target="sites">Sites</button>
+    <button class="tab" data-target="backup">Backup</button>
+  </div>
+  
+  <div class="container">
+    <div class="pane active" id="pane-general">
+      <div class="stats">
+        <div class="stat"><div class="stat-val" id="statEntries">-</div><div class="stat-lbl">Entries</div></div>
+        <div class="stat"><div class="stat-val" id="statStorage">-</div><div class="stat-lbl">Storage</div></div>
+        <div class="stat"><div class="stat-val" id="statDomains">-</div><div class="stat-lbl">Domains</div></div>
+      </div>
+      <div class="row">
+        <span class="row-label">Auto-save</span>
+        <label class="toggle"><input type="checkbox" id="settingEnabled" checked><span class="toggle-slider"></span></label>
+      </div>
+      <div class="row">
+        <span class="row-label">Clipboard History</span>
+        <label class="toggle"><input type="checkbox" id="settingClipboard"><span class="toggle-slider"></span></label>
+      </div>
+      <div class="row">
+        <div>
+          <div class="row-label" style="margin-bottom: 0;">Keyboard Shortcut</div>
+          <div id="currentShortcutDisplay" style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">Loading...</div>
+        </div>
+        <div class="row-right">
+          <button class="btn" id="btnChangeShortcut" style="padding: 6px 12px; font-size: 12px;">Change</button>
+          <label class="toggle"><input type="checkbox" id="settingShortcut" checked><span class="toggle-slider"></span></label>
+        </div>
+      </div>
+    </div>
+    
+    <div class="pane" id="pane-storage">
+      <div class="row">
+        <span class="row-label">Auto-cleanup</span>
+        <div class="row-right">
+          <select id="settingCleanup">
+            <option value="0">Never</option>
+            <option value="7" selected>7 days</option>
+            <option value="30">30 days</option>
+            <option value="90">90 days</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <span class="row-label">History per field</span>
+        <div class="row-right">
+          <input type="number" id="settingHistoryLimit" value="10" min="1" max="50">
+        </div>
+      </div>
+      <div class="row">
+        <span class="row-label">Debounce (ms)</span>
+        <div class="row-right">
+          <input type="number" id="settingDebounce" value="1000" min="500" max="5000" step="100">
+        </div>
+      </div>
+      <div class="row">
+        <span class="row-label">Cloud Sync</span>
+        <label class="toggle"><input type="checkbox" id="settingSync"><span class="toggle-slider"></span></label>
+      </div>
+    </div>
+    
+    <div class="pane" id="pane-sites">
+      <textarea id="settingBlacklist" placeholder="bank.com&#10;gmail.com&#10;paypal.com"></textarea>
+      <div class="btns">
+        <button class="btn btn-danger" id="btnClearBlacklist">Clear All</button>
+      </div>
+    </div>
+    
+    <div class="pane" id="pane-backup">
+      <div class="btns">
+        <button class="btn btn-primary" id="btnExport">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Export
+        </button>
+        <button class="btn" id="btnImport">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          Import
+        </button>
+        <button class="btn btn-danger" id="btnWipe">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+          Wipe All
+        </button>
+      </div>
+      <input type="file" id="fileImport" class="hidden" accept=".json">
+    </div>
+  </div>
+</div>
+  
+  <div class="toast" id="toast"></div>
+  <script src="settings.js"></script>
+</body>
+</html>
