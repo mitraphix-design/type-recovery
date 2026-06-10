@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Mitraphix Type Recovery",
-  "version": "1.2.0",
+  "version": "1.2.2",
   "description": "Securely auto-saves your typed text in the browser to prevent data loss.",
   "permissions": [
     "storage",
     "activeTab",
     "clipboardWrite",
     "commands",
-    "alarms"
+    "alarms",
+    "unlimitedStorage"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -51,7 +52,7 @@
     {
       "matches": ["<all_urls>"],
       "js": ["content.js"],
-      "run_at": "document_idle",
+      "run_at": "document_end",
       "all_frames": true,
       "match_about_blank": true,
       "match_origin_as_fallback": true

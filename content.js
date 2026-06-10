@@ -1,43 +1,313 @@
 let typingTimer;
-const doneTypingInterval = 1000;
+let doneTypingInterval = 1000;
 let currentIcon = null;
 let currentPopup = null;
 let activeInput = null;
 let currentIconObserver = null;
 const _mtrObservedRoots = new WeakSet();
-/**
- * Get the real tab URL from the background script.
- * sender.tab.url always reflects the address bar URL, regardless of iframes.
- * We cache it on startup so all subsequent calls are synchronous.
- */
+const _mtrBoundRefs = [];
+const _mtrObservedRootRefs = [];
+let _mtrUiContainer = null;
+let _mtrShadowRoot = null;
+
+// Tab-unique session identification to isolate multi-tab edits (Issue 26)
+let _mtrSessionId = 'sess_default';
 let _mtrTabHost = null;
 let _mtrTabPath = null;
+let _mtrUrlResolved = false;
 
-if (window !== window.top) {
-    // We're inside an iframe — ask background for the real tab URL
+let _mtrUrlResolveCallback = null;
+const _mtrUrlReady = new Promise(resolve => {
+    _mtrUrlResolveCallback = resolve;
+});
+
+function fallbackTabInfo() {
+    _mtrTabHost = window.location.hostname;
+    _mtrTabPath = window.location.pathname;
     try {
-        chrome.runtime.sendMessage({ action: 'get-tab-url' }, (response) => {
-            if (response && response.url) {
+        let fallbackSessId = sessionStorage.getItem('mtr_session_id');
+        if (!fallbackSessId) {
+            fallbackSessId = 'sess_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9);
+            sessionStorage.setItem('mtr_session_id', fallbackSessId);
+        }
+        _mtrSessionId = fallbackSessId;
+    } catch (_) {
+        _mtrSessionId = 'sess_default';
+    }
+    _mtrUrlResolved = true;
+    _mtrUrlResolveCallback();
+}
+
+// Context invalidation prevention variables and functions
+let _mtrCleanedUp = false;
+let _mtrScanInterval = null;
+let _mtrActiveElementInterval = null;
+let _mtrGlobalObserver = null;
+const _mtrShadowInnerObservers = [];
+
+function isContextValid() {
+    try {
+        if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id || !chrome.storage || !chrome.storage.local) {
+            cleanupAllMtr();
+            return false;
+        }
+        return true;
+    } catch (_) {
+        cleanupAllMtr();
+        return false;
+    }
+}
+
+function isContextError(err) {
+    if (!err) return false;
+    const msg = (err.message || String(err)).toLowerCase();
+    return msg.includes('context invalidated') || 
+           msg.includes('context_invalidated') || 
+           msg.includes('extension context') || 
+           msg.includes('reading \'local\'') || 
+           msg.includes('reading \'runtime\'') || 
+           msg.includes('reading \'storage\'') ||
+           msg.includes('cannot read properties of undefined');
+}
+
+function cleanupAllMtr() {
+    if (_mtrCleanedUp) return;
+    _mtrCleanedUp = true;
+    
+    // Clear all intervals safely
+    if (_mtrScanInterval) clearInterval(_mtrScanInterval);
+    if (_mtrActiveElementInterval) clearInterval(_mtrActiveElementInterval);
+    if (typingTimer) {
+        clearTimeout(typingTimer);
+        typingTimer = null;
+    }
+    
+    // Disconnect MutationObservers safely
+    try {
+        if (_mtrGlobalObserver) _mtrGlobalObserver.disconnect();
+    } catch (_) {}
+    for (const obs of _mtrShadowInnerObservers) {
+        try {
+            obs.disconnect();
+        } catch (_) {}
+    }
+    _mtrShadowInnerObservers.length = 0;
+
+    // Clean up bound input element listeners
+    for (const ref of _mtrBoundRefs) {
+        const el = ref.deref();
+        if (el) {
+            try {
+                el.removeEventListener('focus', handleBoundFocus, true);
+                el.removeEventListener('input', handleBoundInput, true);
+            } catch (_) {}
+        }
+    }
+    _mtrBoundRefs.length = 0;
+
+    // Clean up observed shadow root listeners
+    for (const ref of _mtrObservedRootRefs) {
+        const sr = ref.deref();
+        if (sr) {
+            try {
+                 sr.removeEventListener('input', handleMtrInput, true);
+                 sr.removeEventListener('focusin', handleMtrFocusin, true);
+                 sr.removeEventListener('focusout', handleMtrFocusout, true);
+                 sr.removeEventListener('click', handleMtrClick, true);
+            } catch (_) {}
+        }
+    }
+    _mtrObservedRootRefs.length = 0;
+    
+    // Remove injected UI elements
+    removeRecoveryUI();
+    if (_mtrUiContainer) {
+        try { _mtrUiContainer.remove(); } catch (_) {}
+        _mtrUiContainer = null;
+        _mtrShadowRoot = null;
+    }
+    
+    // Remove global event listeners
+    try {
+        document.removeEventListener('input', handleMtrInput, true);
+        document.removeEventListener('focusin', handleMtrFocusin, true);
+        document.removeEventListener('focusout', handleMtrFocusout, true);
+        document.removeEventListener('click', handleMtrClick, true);
+        window.removeEventListener('scroll', handleMtrScroll, true);
+        window.removeEventListener('resize', handleMtrResize, true);
+        document.removeEventListener('keydown', handleMtrKeydown, true);
+        document.removeEventListener('visibilitychange', handleMtrVisibilityChange);
+        window.removeEventListener('blur', handleMtrWindowBlur);
+        document.removeEventListener('submit', handleMtrSubmit, true);
+        document.removeEventListener('reset', handleMtrReset, true);
+        window.removeEventListener('beforeunload', handleMtrBeforeUnload);
+        chrome.runtime.onMessage.removeListener(handleMtrMessage);
+        chrome.storage.onChanged.removeListener(handleMtrStorageChange);
+        document.removeEventListener('mtr-shadow-attached', handleMtrShadowAttached, true);
+    } catch (_) {}
+}
+
+/**
+ * Request real tab URL and unique tab ID from the background script.
+ * Resolves the global _mtrUrlReady promise to prevent startup race conditions.
+ */
+try {
+    if (isContextValid()) {
+        chrome.runtime.sendMessage({ action: 'get-tab-info' }, (response) => {
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+                fallbackTabInfo();
+                return;
+            }
+            if (response) {
+                if (response.tabId) {
+                    _mtrSessionId = String(response.tabId);
+                } else {
+                    try {
+                        let fallbackSessId = sessionStorage.getItem('mtr_session_id');
+                        if (!fallbackSessId) {
+                            fallbackSessId = 'sess_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9);
+                            sessionStorage.setItem('mtr_session_id', fallbackSessId);
+                        }
+                        _mtrSessionId = fallbackSessId;
+                    } catch (_) {
+                        _mtrSessionId = 'sess_default';
+                    }
+                }
+                
+                // If we are inside an iframe, use the top-level URL from background
+                // Otherwise, use window.location directly
+                const targetUrl = (window !== window.top && response.url) ? response.url : window.location.href;
                 try {
-                    const parsed = new URL(response.url);
+                    const parsed = new URL(targetUrl);
                     _mtrTabHost = parsed.hostname;
                     _mtrTabPath = parsed.pathname;
-                } catch (_) {}
+                } catch (_) {
+                    _mtrTabHost = window.location.hostname;
+                    _mtrTabPath = window.location.pathname;
+                }
+            } else {
+                fallbackTabInfo();
             }
+            _mtrUrlResolved = true;
+            _mtrUrlResolveCallback();
         });
-    } catch (_) {}
+    } else {
+        fallbackTabInfo();
+    }
+} catch (_) {
+    fallbackTabInfo();
+}
+
+let _mtrSettings = null;
+let _mtrSettingsResolveCallback = null;
+const _mtrSettingsReady = new Promise(resolve => {
+    _mtrSettingsResolveCallback = resolve;
+});
+
+const DEFAULT_SETTINGS = {
+    enabled: true,
+    clipboard: false,
+    shortcut: true,
+    cleanupDays: 7,
+    historyLimit: 10,
+    debounce: 1000,
+    syncEnabled: false,
+    blacklist: []
+};
+
+// Load settings on startup and handle dynamic settings changes
+try {
+    if (isContextValid()) {
+        chrome.storage.local.get(['mtr_settings'], (result) => {
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+                _mtrSettingsResolveCallback();
+                return;
+            }
+            if (result && result.mtr_settings) {
+                _mtrSettings = result.mtr_settings;
+                if (_mtrSettings.debounce) {
+                    doneTypingInterval = _mtrSettings.debounce;
+                }
+            } else {
+                _mtrSettings = DEFAULT_SETTINGS;
+            }
+            _mtrSettingsResolveCallback();
+        });
+        chrome.storage.onChanged.addListener(handleMtrStorageChange);
+    } else {
+        _mtrSettingsResolveCallback();
+    }
+} catch (_) {
+    _mtrSettingsResolveCallback();
+}
+
+function handleMtrStorageChange(changes, namespace) {
+    if (!isContextValid()) return;
+    
+    // 1. Settings changes
+    if (changes.mtr_settings && changes.mtr_settings.newValue) {
+        const oldBlocked = isExtensionBlocked();
+        _mtrSettings = changes.mtr_settings.newValue;
+        const newBlocked = isExtensionBlocked();
+        
+        if (_mtrSettings.debounce) {
+            doneTypingInterval = _mtrSettings.debounce;
+        }
+        if (_mtrSettings.enabled === false) {
+            removeRecoveryUI();
+        }
+        
+        // If settings changed from blocked to unblocked, trigger a tree scan
+        if (oldBlocked && !newBlocked) {
+            scanTree(document.body);
+            startScanInterval();
+        } else if (!oldBlocked && newBlocked) {
+            removeRecoveryUI();
+        }
+    }
+
+    // 2. Active host history changes (e.g. from popup or settings wipe/delete)
+    if (_mtrUrlResolved) {
+        const host = getEffectiveHost();
+        const storageKey = 'mtr_' + host;
+        if (changes[storageKey]) {
+            const newHistory = changes[storageKey].newValue || [];
+            if (newHistory.length === 0) {
+                removeRecoveryUI();
+            } else if (activeInput && activeInput.isConnected) {
+                const path = getEffectivePath();
+                const inputId = getContainerIdentifier(activeInput);
+                                const fieldHistory = newHistory.filter(h => h && h.path === path && h.inputId === inputId && h.sessionId === _mtrSessionId);
+                if (fieldHistory.length === 0) {
+                    removeRecoveryUI();
+                } else if (!currentPopup) {
+                    showFloatingIcon(activeInput, fieldHistory);
+                } else {
+                    const rect = activeInput.getBoundingClientRect();
+                    showRecoveryPopup(activeInput, fieldHistory, rect);
+                }
+            }
+        }
+    }
 }
 
 function getEffectiveHost() {
     // Use cached tab URL if available (most reliable for iframes)
-    if (_mtrTabHost) return _mtrTabHost;
+    if (window !== window.top && _mtrTabHost) return _mtrTabHost;
     return window.location.hostname;
 }
 
 function getEffectivePath() {
+    let path = window.location.pathname;
     // Use cached tab URL path if available (most reliable for iframes)
-    if (_mtrTabPath) return _mtrTabPath;
-    return window.location.pathname;
+    if (window !== window.top && _mtrTabPath) {
+        path = _mtrTabPath;
+    }
+    // Append the tab ID (sessionId) to the path to isolate tab data and show it in the dashboard (Issue 26)
+    if (_mtrSessionId && _mtrSessionId !== 'sess_default') {
+        path = path.endsWith('/') ? path + _mtrSessionId : path + '/' + _mtrSessionId;
+    }
+    return path;
 }
 
 
@@ -56,9 +326,12 @@ function getDeepTarget(e) {
 }
 
 function handleMtrInput(e) {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
     try {
         const container = getEditingContainer(getDeepTarget(e));
         if (container) {
+            removeRecoveryUI(); // Conceal floating UI during active typing
             clearTimeout(typingTimer);
             const textValue = container.isContentEditable || container.getAttribute('role') === 'textbox' 
                 ? (container.innerText || container.textContent) 
@@ -70,6 +343,7 @@ function handleMtrInput(e) {
             } else if (text.length >= 3) {
                 const wasCleared = container.dataset.mtrCleared === 'true';
                 typingTimer = setTimeout(() => {
+                    if (!isContextValid()) return;
                     typingTimer = null; // Mark as safely executed!
                     container.dataset.mtrCleared = 'false';
                     saveTypedText(text, container, wasCleared);
@@ -77,13 +351,18 @@ function handleMtrInput(e) {
             }
         }
     } catch (err) { 
-        if (err.message && err.message.includes('Extension context invalidated')) return;
+        if (isContextError(err)) {
+            cleanupAllMtr();
+            return;
+        }
         console.error('MTR Error:', err); 
     }
 }
 document.addEventListener('input', handleMtrInput, true);
 
 function handleMtrFocusin(e) {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
     try {
         const container = getEditingContainer(getDeepTarget(e));
         if (container) {
@@ -91,13 +370,35 @@ function handleMtrFocusin(e) {
             checkAndShowIcon(container);
         }
     } catch (err) { 
-        if (err.message && err.message.includes('Extension context invalidated')) return;
+        if (isContextError(err)) {
+            cleanupAllMtr();
+            return;
+        }
         console.error('MTR Error:', err); 
     }
 }
 document.addEventListener('focusin', handleMtrFocusin, true);
 
+function handleMtrFocusout(e) {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
+    try {
+        const container = getEditingContainer(getDeepTarget(e));
+        if (container) {
+            triggerImmediateSave(container);
+        }
+    } catch (err) {
+        if (isContextError(err)) {
+            cleanupAllMtr();
+            return;
+        }
+    }
+}
+document.addEventListener('focusout', handleMtrFocusout, true);
+
 function handleMtrClick(e) {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
     try {
         const deepTarget = getDeepTarget(e);
         if (currentPopup && !currentPopup.contains(deepTarget) && deepTarget !== currentIcon && !currentIcon?.contains(deepTarget)) {
@@ -110,17 +411,44 @@ function handleMtrClick(e) {
             checkAndShowIcon(container);
         }
     } catch (err) { 
-        if (err.message && err.message.includes('Extension context invalidated')) return;
+        if (isContextError(err)) {
+            cleanupAllMtr();
+            return;
+        }
         console.error('MTR Error:', err); 
     }
 }
 document.addEventListener('click', handleMtrClick, true);
 
-window.addEventListener('scroll', (e) => {
+let scrollTick = false;
+function handleMtrScroll(e) {
+    if (!isContextValid()) return;
     if (currentPopup && (e.target === currentPopup || currentPopup.contains(e.target))) return;
+    
+    if (!scrollTick) {
+        scrollTick = true;
+        requestAnimationFrame(() => {
+            scrollTick = false;
+            if (!isContextValid()) return;
+            if (activeInput) {
+                if (currentIcon && typeof currentIcon._mtrUpdatePosition === 'function') {
+                    currentIcon._mtrUpdatePosition();
+                }
+                if (currentPopup && typeof currentPopup._mtrUpdatePosition === 'function') {
+                    currentPopup._mtrUpdatePosition();
+                }
+            }
+        });
+    }
+}
+
+function handleMtrResize() {
+    if (!isContextValid()) return;
     removeRecoveryUI();
-}, true);
-window.addEventListener('resize', removeRecoveryUI, true);
+}
+
+window.addEventListener('scroll', handleMtrScroll, true);
+window.addEventListener('resize', handleMtrResize, true);
 
 /**
  * Universal deep active element detection.
@@ -173,8 +501,21 @@ function isEditableElement(el) {
  * inputs inside closed shadow DOMs (e.g. Google Mixboard) where input/focusin
  * events never reach our document-level listeners.
  */
-document.addEventListener('keydown', (e) => {
+function handleMtrKeydown(e) {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
     try {
+        // Intercept Enter key to save text immediately before page submits or clears the text (Issue 23)
+        if (e.key === 'Enter') {
+            const deepEl = getDeepActiveElement();
+            const container = getEditingContainer(deepEl) || deepEl;
+            if (container && isEditableElement(container)) {
+                if (!e.shiftKey) {
+                    triggerImmediateSave(container);
+                }
+            }
+        }
+
         // Ignore modifier-only keys
         if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') return;
 
@@ -189,8 +530,10 @@ document.addEventListener('keydown', (e) => {
 
         // Also handle saving: schedule a debounced save for shadow DOM inputs
         if (container) {
+            removeRecoveryUI(); // Conceal floating UI during active typing
             clearTimeout(typingTimer);
             typingTimer = setTimeout(() => {
+                if (!isContextValid()) return;
                 typingTimer = null;
                 const textValue = container.isContentEditable || container.getAttribute('role') === 'textbox'
                     ? (container.innerText || container.textContent)
@@ -206,14 +549,34 @@ document.addEventListener('keydown', (e) => {
             }, doneTypingInterval);
         }
     } catch (err) {
-        if (err.message && err.message.includes('Extension context invalidated')) return;
+        if (isContextError(err)) {
+            cleanupAllMtr();
+            return;
+        }
     }
-}, true);
+}
+document.addEventListener('keydown', handleMtrKeydown, true);
 
 // Also detect focus on deep shadow DOM elements via periodic activeElement check
 let _mtrLastActiveEl = null;
-setInterval(() => {
+let _mtrLastUrl = window.location.href;
+let _mtrLastCleanTime = Date.now();
+_mtrActiveElementInterval = setInterval(() => {
+    if (!isContextValid()) return;
     try {
+        // Run periodic WeakRef cleanup every 30 seconds to prevent tracking array memory leaks
+        if (Date.now() - _mtrLastCleanTime > 30000) {
+            _mtrLastCleanTime = Date.now();
+            cleanDeadRefs();
+        }
+
+        // Detect SPA route URL changes and restart scanner
+        if (window.location.href !== _mtrLastUrl) {
+            _mtrLastUrl = window.location.href;
+            _mtrGlobalScanCount = 0;
+            startScanInterval();
+        }
+
         const deepEl = getDeepActiveElement();
         if (deepEl && deepEl !== _mtrLastActiveEl && deepEl !== document.body) {
             _mtrLastActiveEl = deepEl;
@@ -226,70 +589,6 @@ setInterval(() => {
     } catch (_) {}
 }, 1000);
 
-/**
- * Shadow DOM Support: Attach event listeners inside shadow roots
- * so we can detect inputs hidden by Web Components (e.g. Google Mixboard, Lit apps).
- */
-function attachShadowListeners(shadowRoot) {
-    if (!shadowRoot || _mtrObservedRoots.has(shadowRoot)) return;
-    _mtrObservedRoots.add(shadowRoot);
-
-    shadowRoot.addEventListener('input', handleMtrInput, true);
-    shadowRoot.addEventListener('focusin', handleMtrFocusin, true);
-    shadowRoot.addEventListener('click', handleMtrClick, true);
-
-    // Recursively observe nested shadow roots
-    const innerObserver = new MutationObserver((mutations) => {
-        for (const mutation of mutations) {
-            for (const node of mutation.addedNodes) {
-                if (node.nodeType === 1) scanForShadowRoots(node);
-            }
-        }
-    });
-    innerObserver.observe(shadowRoot, { childList: true, subtree: true });
-
-    // Scan existing children
-    shadowRoot.querySelectorAll('*').forEach(el => {
-        if (el.shadowRoot) attachShadowListeners(el.shadowRoot);
-    });
-}
-
-function scanForShadowRoots(node) {
-    if (!node || node.nodeType !== 1) return;
-    if (node.shadowRoot) attachShadowListeners(node.shadowRoot);
-    node.querySelectorAll('*').forEach(el => {
-        if (el.shadowRoot) attachShadowListeners(el.shadowRoot);
-    });
-}
-
-// Observe the entire document for new elements that may create shadow roots
-const _mtrShadowObserver = new MutationObserver((mutations) => {
-    for (const mutation of mutations) {
-        for (const node of mutation.addedNodes) {
-            if (node.nodeType === 1) scanForShadowRoots(node);
-        }
-    }
-});
-_mtrShadowObserver.observe(document.documentElement, { childList: true, subtree: true });
-
-// Initial scan for any shadow roots already in the page
-scanForShadowRoots(document.body);
-
-// Periodic deep scan: Some apps (e.g. Google Mixboard) create shadow roots after
-// document_idle. Re-scan a few times to catch late-initializing components.
-// mainworld.js forces these to mode:'open' so they're visible to us.
-let _mtrScanCount = 0;
-const _mtrScanInterval = setInterval(() => {
-    scanForShadowRoots(document.body);
-    _mtrScanCount++;
-    if (_mtrScanCount >= 10) clearInterval(_mtrScanInterval);
-}, 2000);
-
-/**
- * Quillbot-style approach: Directly find and attach to ALL editable elements.
- * This works even when shadow DOM events don't bubble, because we're
- * attaching listeners directly ON the elements themselves.
- */
 const _mtrBoundElements = new WeakSet();
 const EDITABLE_SELECTOR = [
     'textarea',
@@ -300,20 +599,25 @@ const EDITABLE_SELECTOR = [
     '[role="textbox"]'
 ].join(', ');
 
-function bindEditableElement(el) {
-    if (!el || _mtrBoundElements.has(el)) return;
-    if (isSensitiveInput(el)) return;
-    _mtrBoundElements.add(el);
-
-    el.addEventListener('focus', () => {
+function handleBoundFocus(e) {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
+    try {
+        const el = e.currentTarget || e.target;
         const container = getEditingContainer(el) || el;
         activeInput = container;
         checkAndShowIcon(container);
-    }, true);
+    } catch (_) {}
+}
 
-    el.addEventListener('input', () => {
+function handleBoundInput(e) {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
+    try {
+        const el = e.currentTarget || e.target;
         const container = getEditingContainer(el) || el;
         activeInput = container;
+        removeRecoveryUI(); // Conceal floating UI during active typing
         clearTimeout(typingTimer);
         const textValue = container.isContentEditable || (container.getAttribute && container.getAttribute('role') === 'textbox')
             ? (container.innerText || container.textContent)
@@ -325,54 +629,175 @@ function bindEditableElement(el) {
         } else if (text.length >= 3) {
             const wasCleared = container.dataset.mtrCleared === 'true';
             typingTimer = setTimeout(() => {
+                if (!isContextValid()) return;
                 typingTimer = null;
                 container.dataset.mtrCleared = 'false';
                 saveTypedText(text, container, wasCleared);
             }, doneTypingInterval);
         }
-    }, true);
-}
-
-function scanAndBindEditables(root) {
-    if (!root || !root.querySelectorAll) return;
-    try {
-        root.querySelectorAll(EDITABLE_SELECTOR).forEach(bindEditableElement);
-        // Also scan inside open shadow roots
-        root.querySelectorAll('*').forEach(el => {
-            if (el.shadowRoot) {
-                scanAndBindEditables(el.shadowRoot);
-            }
-        });
     } catch (_) {}
 }
 
-// Initial scan
-scanAndBindEditables(document.body);
+function bindEditableElement(el) {
+    if (!el || _mtrBoundElements.has(el)) return;
+    if (isSensitiveInput(el)) return;
+    _mtrBoundElements.add(el);
 
-// Watch for new editable elements being added to the DOM
-const _mtrEditableObserver = new MutationObserver((mutations) => {
+    el.addEventListener('focus', handleBoundFocus, true);
+    el.addEventListener('input', handleBoundInput, true);
+    _mtrBoundRefs.push(new WeakRef(el));
+}
+
+function cleanDeadRefs() {
+    for (let i = _mtrBoundRefs.length - 1; i >= 0; i--) {
+        if (!_mtrBoundRefs[i].deref()) {
+            _mtrBoundRefs.splice(i, 1);
+        }
+    }
+    for (let i = _mtrObservedRootRefs.length - 1; i >= 0; i--) {
+        if (!_mtrObservedRootRefs[i].deref()) {
+            _mtrObservedRootRefs.splice(i, 1);
+        }
+    }
+}
+
+/**
+ * Fast, TreeWalker-based DOM scanner that walks the tree and detects
+ * editables and shadow root hosts in a single pass without sweeping using querySelectorAll('*').
+ */
+function scanTree(root) {
+    if (!root) return;
+    if (isExtensionBlocked()) return;
+    
+    if (root === document.body) {
+        cleanDeadRefs();
+    }
+    
+    // Check root itself
+    if (root.nodeType === Node.ELEMENT_NODE) {
+        if (isEditableElement(root)) {
+            bindEditableElement(root);
+        }
+        if (root.shadowRoot) {
+            attachShadowListeners(root.shadowRoot);
+        }
+    } else if (root instanceof ShadowRoot) {
+        if (root.host && root.host.nodeType === Node.ELEMENT_NODE) {
+            if (isEditableElement(root.host)) {
+                bindEditableElement(root.host);
+            }
+        }
+    }
+    
+    try {
+        const walker = document.createTreeWalker(
+            root,
+            NodeFilter.SHOW_ELEMENT,
+            {
+                acceptNode: function(node) {
+                    if (isEditableElement(node) || node.shadowRoot) {
+                        return NodeFilter.FILTER_ACCEPT;
+                    }
+                    return NodeFilter.FILTER_SKIP;
+                }
+            },
+            false
+        );
+        
+        let currentNode = walker.nextNode();
+        while (currentNode) {
+            if (isEditableElement(currentNode)) {
+                bindEditableElement(currentNode);
+            }
+            if (currentNode.shadowRoot) {
+                attachShadowListeners(currentNode.shadowRoot);
+            }
+            currentNode = walker.nextNode();
+        }
+    } catch (e) {
+        // Fallback to querySelectorAll if TreeWalker fails
+        try {
+            if (root.querySelectorAll) {
+                root.querySelectorAll(EDITABLE_SELECTOR).forEach(bindEditableElement);
+                root.querySelectorAll('*').forEach(el => {
+                    if (el.shadowRoot) attachShadowListeners(el.shadowRoot);
+                });
+            }
+        } catch (_) {}
+    }
+}
+
+/**
+ * Shadow DOM Support: Attach event listeners inside shadow roots
+ * so we can detect inputs hidden by Web Components.
+ */
+function attachShadowListeners(shadowRoot) {
+    if (!shadowRoot || _mtrObservedRoots.has(shadowRoot)) return;
+    _mtrObservedRoots.add(shadowRoot);
+
+    shadowRoot.addEventListener('input', handleMtrInput, true);
+    shadowRoot.addEventListener('focusin', handleMtrFocusin, true);
+    shadowRoot.addEventListener('focusout', handleMtrFocusout, true);
+    shadowRoot.addEventListener('click', handleMtrClick, true);
+    _mtrObservedRootRefs.push(new WeakRef(shadowRoot));
+
+    // Recursively observe nested shadow roots
+    const innerObserver = new MutationObserver((mutations) => {
+        if (!isContextValid()) return;
+        for (const mutation of mutations) {
+            for (const node of mutation.addedNodes) {
+                if (node.nodeType === Node.ELEMENT_NODE) {
+                    scanTree(node);
+                }
+            }
+        }
+    });
+    try {
+        innerObserver.observe(shadowRoot, { childList: true, subtree: true });
+        _mtrShadowInnerObservers.push(innerObserver);
+    } catch (_) {}
+
+    // Scan existing children of this shadow root
+    scanTree(shadowRoot);
+}
+
+// Observe the entire document for new elements that may create shadow roots or editable elements (Issue 06)
+_mtrGlobalObserver = new MutationObserver((mutations) => {
+    if (!isContextValid()) return;
     for (const mutation of mutations) {
         for (const node of mutation.addedNodes) {
-            if (node.nodeType === 1) {
-                // Check if the added node itself is editable
-                if (node.matches && node.matches(EDITABLE_SELECTOR)) {
-                    bindEditableElement(node);
-                }
-                // Scan descendants
-                scanAndBindEditables(node);
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                scanTree(node);
             }
         }
     }
 });
-_mtrEditableObserver.observe(document.documentElement, { childList: true, subtree: true });
+try {
+    _mtrGlobalObserver.observe(document.documentElement, { childList: true, subtree: true });
+} catch (_) {}
 
-// Re-scan periodically to catch late-rendered elements (SPA navigation, lazy-loaded components)
-let _mtrEditableScanCount = 0;
-const _mtrEditableScanInterval = setInterval(() => {
-    scanAndBindEditables(document.body);
-    _mtrEditableScanCount++;
-    if (_mtrEditableScanCount >= 15) clearInterval(_mtrEditableScanInterval);
-}, 2000);
+// Consolidate scan interval logic into a reusable helper
+let _mtrGlobalScanCount = 0;
+function startScanInterval() {
+    if (_mtrScanInterval) clearInterval(_mtrScanInterval);
+    _mtrScanInterval = setInterval(() => {
+        if (!isContextValid()) return;
+        scanTree(document.body);
+        _mtrGlobalScanCount++;
+        if (_mtrGlobalScanCount >= 10) {
+            clearInterval(_mtrScanInterval);
+            _mtrScanInterval = null;
+        }
+    }, 2000);
+}
+
+// Initial scan and start interval deferred until settings and url info are loaded
+Promise.all([_mtrSettingsReady, _mtrUrlReady]).then(() => {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
+    scanTree(document.body);
+    startScanInterval();
+});
 
 
 function isSensitiveInput(container) {
@@ -380,24 +805,62 @@ function isSensitiveInput(container) {
     
     // Explicit security block (covers types that natively hide text or aren't meant for typing recovery)
     const type = (container.getAttribute('type') || container.type || '').toLowerCase();
-    const invalidTypes = ['password', 'hidden', 'checkbox', 'radio', 'file', 'color', 'submit', 'reset', 'button', 'image', 'range', 'date', 'datetime-local', 'month', 'time', 'week'];
+    const invalidTypes = ['password', 'hidden', 'checkbox', 'radio', 'file', 'color', 'submit', 'reset', 'button', 'image', 'range', 'date', 'datetime-local', 'month', 'time', 'week', 'number', 'tel'];
     if (invalidTypes.includes(type)) return true;
+
+    // Block numeric or telephone input modes (often used for PINs, OTPs, card numbers)
+    const inputmode = (container.getAttribute('inputmode') || '').toLowerCase();
+    if (inputmode === 'numeric' || inputmode === 'tel') return true;
 
     // Advanced heuristics: Block PII based on autocomplete standard hints
     const autocomplete = (container.getAttribute('autocomplete') || '').toLowerCase();
-    if (autocomplete && /(password|cc-|card|cvv|cvc|ssn|bday|new-password)/.test(autocomplete)) return true;
+    if (autocomplete && /(password|cc-|card|cvv|cvc|csc|ssn|bday|new-password|one-time-code)/.test(autocomplete)) return true;
 
     // Deep identification search: Target frameworks masking critical privacy fields as type="text"
-    const keywords = ['password', 'pwd', 'ssn', 'socialsecurity', 'cvv', 'cvc', 'cardnumber', 'creditcard', 'debitcard', 'securecode', '2fa', 'otp'];
+    const keywordsRegex = /\b(password|pwd|ssn|socialsecurity|cvv|cvc|csc|cardnumber|creditcard|debitcard|securecode|passcode|secret|2fa|otp|token)\b/i;
     const id = (container.id || '').toLowerCase();
     const name = (container.name || '').toLowerCase();
     const label = (container.getAttribute('aria-label') || '').toLowerCase();
+    const placeholder = (container.getAttribute('placeholder') || '').toLowerCase();
+    const className = typeof container.className === 'string' ? container.className.toLowerCase() : '';
     
-    for (const keyword of keywords) {
-        if (id.includes(keyword) || name.includes(keyword) || label.includes(keyword)) {
+    const cleaned = `${id} ${name} ${label} ${placeholder} ${className}`;
+    const spaceSeparated = cleaned.replace(/[\-_]/g, ' ');
+    const merged = cleaned.replace(/[\-_]/g, '');
+    const searchText = `${spaceSeparated} ${merged}`;
+    
+    if (keywordsRegex.test(searchText)) {
+        return true;
+    }
+    
+    const pinRegex = /\bpin\b|pincode|card-pin|cardpin|security-pin/i;
+    if (pinRegex.test(id) || pinRegex.test(name) || pinRegex.test(label) || pinRegex.test(placeholder) || pinRegex.test(className)) {
+        return true;
+    }
+    
+    return false;
+}
+
+function isDomainBlacklisted(host, blacklist) {
+    if (!blacklist || !Array.isArray(blacklist) || blacklist.length === 0) return false;
+    const cleanHost = host.toLowerCase().replace(/^www\./, '');
+    for (const item of blacklist) {
+        let cleanItem = item.toLowerCase().trim();
+        if (!cleanItem) continue;
+        cleanItem = cleanItem.replace(/^(https?:\/\/)?(www\.)?(\*\.)?/, '').split('/')[0];
+        if (!cleanItem) continue;
+        if (cleanHost === cleanItem || cleanHost.endsWith('.' + cleanItem)) {
             return true;
         }
     }
+    return false;
+}
+
+function isExtensionBlocked() {
+    if (!_mtrSettings) return true;
+    if (_mtrSettings.enabled === false) return true;
+    const host = getEffectiveHost();
+    if (isDomainBlacklisted(host, _mtrSettings.blacklist)) return true;
     return false;
 }
 
@@ -430,6 +893,38 @@ function getEditingContainer(target) {
     return editableContainer;
 }
 
+function getStableDOMPath(el) {
+    if (!el || !el.tagName) return '';
+    const path = [];
+    let current = el;
+    while (current && current.nodeType === Node.ELEMENT_NODE) {
+        let siblingIndex = 0;
+        let sibling = current.previousSibling;
+        while (sibling) {
+            if (sibling.nodeType === Node.ELEMENT_NODE && sibling.tagName === current.tagName) {
+                siblingIndex++;
+            }
+            sibling = sibling.previousSibling;
+        }
+        const tagName = current.tagName.toLowerCase();
+        path.unshift(`${tagName}[${siblingIndex}]`);
+        // Move to parent or pierce shadow root host
+        const parent = current.parentElement;
+        if (!parent) {
+            const rootNode = current.getRootNode();
+            if (rootNode && rootNode instanceof ShadowRoot) {
+                path.unshift('shadow-root');
+                current = rootNode.host;
+            } else {
+                break;
+            }
+        } else {
+            current = parent;
+        }
+    }
+    return path.join('>');
+}
+
 function getContainerIdentifier(container) {
     if (!container) return 'default';
     try {
@@ -452,8 +947,37 @@ function getContainerIdentifier(container) {
         // If the ID was dynamically blocked above, fall back to it here as a last resort before UI index
         if (container.id) return container.id;
         
-        const index = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"], [role="textbox"]')).indexOf(container);
-        return 'input_' + (index !== -1 ? index : 'gen_' + Math.floor(Math.random() * 10000));
+        let index = -1;
+        try {
+            // First check standard selector matching the old baseline (including plaintext-only for Gemini)
+            index = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]')).indexOf(container);
+            if (index === -1) {
+                index = Array.from(document.querySelectorAll('input, textarea, [contenteditable], [role="textbox"]'))
+                    .filter(isEditableElement)
+                    .indexOf(container);
+            }
+        } catch (_) {}
+        
+        if (index !== -1) {
+            return 'input_' + index;
+        }
+        
+        // If not found in document query (e.g. inside a shadow root), search within its root node (Issue 02)
+        const root = container.getRootNode();
+        if (root && root !== document) {
+            try {
+                const shadowIndex = Array.from(root.querySelectorAll('input, textarea, [contenteditable], [role="textbox"]'))
+                    .filter(isEditableElement)
+                    .indexOf(container);
+                if (shadowIndex !== -1) {
+                    const hostPath = root.host ? getStableDOMPath(root.host) : 'host';
+                    return `shadow_${hostPath}_${shadowIndex}`;
+                }
+            } catch (_) {}
+        }
+        
+        // Final fallback: deterministic stable DOM path to completely eliminate Math.random() (Issue 02)
+        return 'path_' + getStableDOMPath(container);
     } catch (e) {
         return 'default';
     }
@@ -468,16 +992,77 @@ function isSameSessionOrEdit(oldText, newText, oldTimestamp, wasCleared) {
     // 2. Time Expired Breakpoint (If 2 hours have passed, force a backup to be safe)
     if (Date.now() - oldTimestamp > 2 * 60 * 60 * 1000) return false;
     
+    // Proactively protect against large deletions:
+    // If they deleted more than 5 characters, never overwrite the longer history entry.
+    if (oldText.length - newText.length > 5) return false;
+    
     // 3. Direct Continuity / Backspacing
     if (newText.startsWith(oldText) || oldText.startsWith(newText)) return true;
     
     // 4. Minor Typo Fixes in Short Texts
     // If they typed a short sentence (<40 chars) and just shifted a few letters
-    if (oldText.length < 40 && Math.abs(oldText.length - newText.length) <= 5) return true;
+    if (oldText.length < 40 && Math.abs(oldText.length - newText.length) <= 5) {
+        // Add overlap check: at least 50% of unique characters must match to prevent unrelated words from overwriting the card
+        const oldChars = Array.from(oldText.toLowerCase());
+        const newChars = Array.from(newText.toLowerCase());
+        const oldSet = new Set(oldChars);
+        const newSet = new Set(newChars);
+        let overlap = 0;
+        for (const c of newSet) {
+            if (oldSet.has(c)) overlap++;
+        }
+        const unionSize = new Set([...oldSet, ...newSet]).size;
+        if (unionSize > 0 && (overlap / unionSize) >= 0.5) {
+            return true;
+        }
+    }
     
     // Split into words for deeper analysis
     const oldWords = oldText.trim().split(/\s+/);
     const newWords = newText.trim().split(/\s+/);
+    
+    // Character-level Jaccard similarity fallback for space-less Asian languages (Issue 11)
+    const isSpaceless = (oldWords.length <= 3 && oldText.length > 10) || (newWords.length <= 3 && newText.length > 10);
+    if (isSpaceless) {
+        const oldChars = Array.from(oldText.trim());
+        const newChars = Array.from(newText.trim());
+        
+        if (oldChars.length > 5 && newChars.length > 5) {
+            const oldSet = new Set(oldChars.map(c => c.toLowerCase()));
+            const newSet = new Set(newChars.map(c => c.toLowerCase()));
+            
+            let overlap = 0;
+            for (const c of newSet) {
+                if (oldSet.has(c)) overlap++;
+            }
+            
+            const unionSize = new Set([...oldSet, ...newSet]).size;
+            const similarity = overlap / unionSize;
+            
+            if (similarity < 0.3) return false;
+            if (similarity >= 0.6) return true;
+            
+            // Character-level Prefix Checking for spaceless languages (Issue 11)
+            const prefixLen = Math.min(5, oldChars.length, newChars.length);
+            if (prefixLen >= 3) {
+                let matchCount = 0;
+                for (let i = 0; i < prefixLen; i++) {
+                    if (oldChars[i].toLowerCase() === newChars[i].toLowerCase()) matchCount++;
+                }
+                if (matchCount >= 3) return true;
+            }
+            
+            // Character-level Suffix Checking for spaceless languages (Issue 11)
+            const suffixLen = Math.min(5, oldChars.length, newChars.length);
+            if (suffixLen >= 3) {
+                let matchCount = 0;
+                for (let i = 1; i <= suffixLen; i++) {
+                    if (oldChars[oldChars.length - i].toLowerCase() === newChars[newChars.length - i].toLowerCase()) matchCount++;
+                }
+                if (matchCount >= 3) return true;
+            }
+        }
+    }
     
     // 5. Jaccard Similarity Subject Change & Grammar Checker Rule
     if (oldWords.length > 3 && newWords.length > 3) {
@@ -529,80 +1114,248 @@ function isSameSessionOrEdit(oldText, newText, oldTimestamp, wasCleared) {
 
 function saveTypedText(text, container, wasCleared = false) {
     try {
-        const host = getEffectiveHost();
-        const path = getEffectivePath();
-        const storageKey = 'mtr_' + host;
-        
-        chrome.storage.local.get([storageKey, 'mtr_settings'], (result) => {
-            const settings = result['mtr_settings'];
-            if (settings) {
-                if (settings.enabled === false) return;
-                const domain = host.replace(/^www\./, '');
-                if (settings.blacklist && settings.blacklist.includes(domain)) return;
-            }
-
-            let history = result[storageKey] || [];
-            const inputId = getContainerIdentifier(container);
-            const existingIndex = history.findIndex(h => h.path === path && h.inputId === inputId);
+        _mtrUrlReady.then(() => {
+            if (!isContextValid()) return;
+            const host = getEffectiveHost();
+            const path = getEffectivePath();
+            const storageKey = 'mtr_' + host;
             
-            if (existingIndex !== -1) {
-                const oldItem = history[existingIndex];
-                if (isSameSessionOrEdit(oldItem.text, text, oldItem.timestamp, wasCleared)) {
-                    if (oldItem.text !== text) {
-                        oldItem.text = text;
-                        oldItem.timestamp = Date.now();
-                        const updated = history.splice(existingIndex, 1)[0];
-                        history.unshift(updated);
+            chrome.storage.local.get([storageKey, 'mtr_settings'], (result) => {
+                if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+                    return;
+                }
+                if (!result) return;
+                const settings = result['mtr_settings'];
+                if (settings) {
+                    if (settings.enabled === false) return;
+                    if (isDomainBlacklisted(host, settings.blacklist)) return;
+                }
+
+                let history = result[storageKey] || [];
+                const inputId = getContainerIdentifier(container);
+                
+                // Check if the exact same text already exists for this input field in the current session
+                const duplicateIndex = history.findIndex(h => h && h.path === path && h.inputId === inputId && h.text === text && h.sessionId === _mtrSessionId);
+                const existingIndex = history.findIndex(h => h && h.path === path && h.inputId === inputId && h.sessionId === _mtrSessionId);
+                
+                if (duplicateIndex !== -1) {
+                    // Update and move to top
+                    const dup = history.splice(duplicateIndex, 1)[0];
+                    dup.timestamp = Date.now();
+                    dup.sessionId = _mtrSessionId;
+                    history.unshift(dup);
+                } else if (existingIndex !== -1) {
+                    const oldItem = history[existingIndex];
+                    if (isSameSessionOrEdit(oldItem.text, text, oldItem.timestamp, wasCleared)) {
+                        if (oldItem.text !== text) {
+                            oldItem.text = text;
+                            oldItem.timestamp = Date.now();
+                            oldItem.sessionId = _mtrSessionId;
+                            const updated = history.splice(existingIndex, 1)[0];
+                            history.unshift(updated);
+                        }
+                    } else {
+                        history.unshift({ text: text, domain: host, path: path, inputId: inputId, timestamp: Date.now(), sessionId: _mtrSessionId });
                     }
                 } else {
-                    history.unshift({ text: text, domain: host, path: path, inputId: inputId, timestamp: Date.now() });
+                    history.unshift({ text: text, domain: host, path: path, inputId: inputId, timestamp: Date.now(), sessionId: _mtrSessionId });
                 }
-            } else {
-                history.unshift({ text: text, domain: host, path: path, inputId: inputId, timestamp: Date.now() });
-            }
-            
-            const limit = settings && settings.historyLimit ? settings.historyLimit : 10;
-            
-            // STRICT ENFORCEMENT: Only truncate older history for this specific input field
-            // Do NOT truncate the entire website's history array
-            let fieldItems = history.filter(h => h.path === path && h.inputId === inputId);
-            while (fieldItems.length > limit) {
-                const oldestItem = fieldItems.pop(); // Older items are at the end of the array
-                const oldestIndex = history.indexOf(oldestItem);
-                if (oldestIndex !== -1) {
-                    history.splice(oldestIndex, 1);
+                
+                const limit = settings && settings.historyLimit ? settings.historyLimit : 10;
+                
+                // STRICT ENFORCEMENT: Only truncate older history for this specific input field
+                // Do NOT truncate the entire website's history array
+                let fieldItems = history.filter(h => h && h.path === path && h.inputId === inputId);
+                while (fieldItems.length > limit) {
+                    const oldestItem = fieldItems.pop(); // Older items are at the end of the array
+                    const oldestIndex = history.indexOf(oldestItem);
+                    if (oldestIndex !== -1) {
+                        history.splice(oldestIndex, 1);
+                    }
                 }
-            }
-            
-            chrome.storage.local.set({ [storageKey]: history });
+
+                // Global host-level history limit to prevent dynamic ID storage bloat
+                const MAX_HOST_ENTRIES = 100;
+                if (history.length > MAX_HOST_ENTRIES) {
+                    history.splice(MAX_HOST_ENTRIES);
+                }
+                
+                chrome.storage.local.set({ [storageKey]: history }, () => {
+                    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+                        return;
+                    }
+                    // Trigger checkAndShowIcon inside the database save callback (Issue 12)
+                    if (activeInput === container) {
+                        checkAndShowIcon(container);
+                    }
+                });
+            });
         });
     } catch (err) { console.error('MTR Error:', err); }
 }
 
-function checkAndShowIcon(container) {
-    const host = getEffectiveHost();
-    const path = getEffectivePath();
-    const storageKey = 'mtr_' + host;
-    
-    chrome.storage.local.get([storageKey, 'mtr_settings'], (result) => {
-        const settings = result['mtr_settings'];
-        if (settings) {
-            if (settings.enabled === false) return;
-            const domain = host.replace(/^www\./, '');
-            if (settings.blacklist && settings.blacklist.includes(domain)) return;
+function triggerImmediateSave(container) {
+    if (!container) return;
+    try {
+        clearTimeout(typingTimer);
+        typingTimer = null;
+        const textValue = container.isContentEditable || (container.getAttribute && container.getAttribute('role') === 'textbox')
+            ? (container.innerText || container.textContent)
+            : container.value;
+        const text = textValue ? textValue.toString().trim() : '';
+        
+        if (text.length === 0) {
+            container.dataset.mtrCleared = 'true';
+        } else if (text.length >= 3) {
+            const wasCleared = container.dataset.mtrCleared === 'true';
+            container.dataset.mtrCleared = 'false';
+            saveTypedText(text, container, wasCleared);
         }
+    } catch (_) {}
+}
 
-        const history = result[storageKey] || [];
-        const inputId = getContainerIdentifier(container);
+function checkAndShowIcon(container) {
+    try {
+        if (currentPopup) return; // Fix Issue 03: Do not disrupt the open popup menu
         
-        // ONLY show entries that belong to this EXACT input field!
-        // Never cross-contaminate recoveries from other forms on the same page.
-        const fieldHistory = history.filter(h => h.path === path && h.inputId === inputId);
-        
-        if (fieldHistory.length > 0) {
-            showFloatingIcon(container, fieldHistory);
+        _mtrUrlReady.then(() => {
+            if (!isContextValid()) return;
+            const host = getEffectiveHost();
+            const path = getEffectivePath();
+            const storageKey = 'mtr_' + host;
+            
+            chrome.storage.local.get([storageKey, 'mtr_settings'], (result) => {
+                if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+                    return;
+                }
+                if (!result) return;
+                const settings = result['mtr_settings'];
+                if (settings) {
+                    if (settings.enabled === false) return;
+                    if (isDomainBlacklisted(host, settings.blacklist)) return;
+                }
+
+                const history = result[storageKey] || [];
+                const inputId = getContainerIdentifier(container);
+                
+                // ONLY show entries that belong to this EXACT input field in the current session!
+                // Never cross-contaminate recoveries from other forms on the same page or other tabs.
+                const fieldHistory = history.filter(h => h && h.path === path && h.inputId === inputId && h.sessionId === _mtrSessionId);
+                
+                if (fieldHistory.length > 0) {
+                    showFloatingIcon(container, fieldHistory);
+                }
+            });
+        });
+    } catch (err) {
+        if (isContextError(err)) {
+            cleanupAllMtr();
+        } else {
+            console.error('MTR Error in checkAndShowIcon:', err);
         }
-    });
+    }
+}
+
+function isFixedOrSticky(el) {
+    let current = el;
+    while (current && current !== document.body && current !== document.documentElement) {
+        try {
+            const style = window.getComputedStyle(current);
+            if (style.position === 'fixed' || style.position === 'sticky') {
+                return true;
+            }
+        } catch (_) {}
+        current = current.parentElement || (current.getRootNode && current.getRootNode().host) || null;
+    }
+    return false;
+}
+
+function isDarkModeActive(target) {
+    try {
+        const systemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        
+        let bodyBg = '';
+        if (document.body) {
+            bodyBg = window.getComputedStyle(document.body).backgroundColor;
+        }
+        if (!bodyBg || bodyBg === 'rgba(0, 0, 0, 0)' || bodyBg === 'transparent') {
+            bodyBg = window.getComputedStyle(document.documentElement).backgroundColor;
+        }
+        
+        if (bodyBg && bodyBg !== 'rgba(0, 0, 0, 0)' && bodyBg !== 'transparent') {
+            const match = bodyBg.match(/\d+/g);
+            if (match && match.length >= 3) {
+                const r = parseInt(match[0], 10);
+                const g = parseInt(match[1], 10);
+                const b = parseInt(match[2], 10);
+                const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                return luminance < 128;
+            }
+        }
+        return systemDark;
+    } catch (_) {
+        return false;
+    }
+}
+
+function isClippedByParent(el) {
+    const rect = el.getBoundingClientRect();
+    let parent = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+    while (parent && parent !== document.body && parent !== document.documentElement) {
+        try {
+            const style = window.getComputedStyle(parent);
+            if (style.overflow === 'hidden' || style.overflow === 'auto' || style.overflow === 'scroll' ||
+                style.overflowX === 'hidden' || style.overflowX === 'auto' || style.overflowX === 'scroll' ||
+                style.overflowY === 'hidden' || style.overflowY === 'auto' || style.overflowY === 'scroll') {
+                const parentRect = parent.getBoundingClientRect();
+                if (rect.bottom <= parentRect.top || rect.top >= parentRect.bottom ||
+                    rect.right <= parentRect.left || rect.left >= parentRect.right) {
+                    return true;
+                }
+            }
+        } catch (_) {}
+        parent = parent.parentElement || (parent.getRootNode && parent.getRootNode().host) || null;
+    }
+    return false;
+}
+
+function isElementInvisible(el) {
+    let current = el;
+    while (current && current !== document.body && current !== document.documentElement) {
+        try {
+            const style = window.getComputedStyle(current);
+            if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+                return true;
+            }
+        } catch (_) {}
+        current = current.parentElement || (current.getRootNode && current.getRootNode().host) || null;
+    }
+    return false;
+}
+
+function getOrCreateUiContainer() {
+    if (_mtrUiContainer && _mtrUiContainer.isConnected && _mtrUiContainer.parentElement === document.body) {
+        return _mtrShadowRoot;
+    }
+    if (_mtrUiContainer) {
+        try { _mtrUiContainer.remove(); } catch (_) {}
+    }
+    _mtrUiContainer = document.createElement('mtr-ui-container');
+    _mtrUiContainer.id = 'mtr-ui-container';
+    _mtrUiContainer.style.cssText = 'display: contents !important;';
+    _mtrShadowRoot = _mtrUiContainer.attachShadow({ mode: 'open' });
+    
+    const styleEl = document.createElement('style');
+    styleEl.textContent = `
+        * {
+            box-sizing: border-box !important;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
+        }
+    `;
+    _mtrShadowRoot.appendChild(styleEl);
+    
+    document.body.appendChild(_mtrUiContainer);
+    return _mtrShadowRoot;
 }
 
 function showFloatingIcon(target, history) {
@@ -610,71 +1363,136 @@ function showFloatingIcon(target, history) {
     const rect = target.getBoundingClientRect();
     
     const iconSize = 26;
+    const wrapperSize = 40;
+    const offset = (wrapperSize - iconSize) / 2; // 7px offset to center the visual icon inside the 40px wrapper
     
+    const isFixedSticky = isFixedOrSticky(target);
+    const isDark = isDarkModeActive(target);
+    const iconBg = isDark ? '#1E293B' : '#FFFFFF';
+    const iconBorder = isDark ? '#334155' : '#E2E8F0';
+    
+    // Wrapper (touch target area) (Issue 15)
     currentIcon = document.createElement('div');
     currentIcon.style.cssText = `
-        position: absolute !important; 
-        width: ${iconSize}px !important; 
-        height: ${iconSize}px !important; 
-        background: #FFFFFF !important; 
-        border: 1px solid #E2E8F0 !important;
-        border-radius: 50% !important; 
+        position: ${isFixedSticky ? 'fixed' : 'absolute'} !important; 
+        width: ${wrapperSize}px !important; 
+        height: ${wrapperSize}px !important; 
+        background: transparent !important; 
         cursor: pointer !important; 
         z-index: 2147483646 !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        transition: top 0.1s ease, left 0.1s ease !important;
+        box-sizing: border-box !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: none !important;
+        line-height: normal !important;
+        pointer-events: auto !important;
+    `;
+    currentIcon.setAttribute('role', 'button');
+    currentIcon.setAttribute('tabindex', '0');
+    currentIcon.setAttribute('aria-label', 'Recover typed text');
+    currentIcon.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            currentIcon.click();
+        }
+    });
+
+    // Visual Icon container (nested inside wrapper)
+    const visualIcon = document.createElement('div');
+    visualIcon.style.cssText = `
+        width: ${iconSize}px !important; 
+        height: ${iconSize}px !important; 
+        background: ${iconBg} !important; 
+        border: 1px solid ${iconBorder} !important;
+        border-radius: 50% !important; 
         box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1), 0 2px 4px -1px rgba(0,0,0,0.06) !important;
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
         opacity: 0.85 !important;
-        transform: scale(0.65) !important;
+        transform: scale(0.8) !important;
         transform-origin: center !important;
-        transition: opacity 0.2s ease, transform 0.2s ease, top 0.1s ease, left 0.1s ease !important;
+        transition: opacity 0.2s ease, transform 0.2s ease !important;
+        box-sizing: border-box !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        line-height: normal !important;
     `;
 
     const img = document.createElement('img');
     img.src = chrome.runtime.getURL("icon.png");
     img.style.cssText = "width: 16px !important; height: 16px !important; object-fit: contain !important; transition: opacity 0.2s ease !important;";
     
-    currentIcon.appendChild(img);
+    visualIcon.appendChild(img);
+    currentIcon.appendChild(visualIcon);
 
     const updatePosition = () => {
-        if (!currentIcon || !target) return;
+        if (!currentIcon || !target || !target.isConnected) {
+            removeRecoveryUI();
+            return;
+        }
         const currentRect = target.getBoundingClientRect();
         
-        let iconTop;
-        if (currentRect.height > 60) {
-            // Pin closely to the bottom mathematically
-            iconTop = window.scrollY + currentRect.bottom - iconSize - 6;
+        // Hide icon if input is scrolled out of viewport bounds, clipped by parent, or invisible
+        if (currentRect.bottom <= 0 || currentRect.top >= window.innerHeight || 
+            currentRect.right <= 0 || currentRect.left >= window.innerWidth || 
+            isClippedByParent(target) || isElementInvisible(target)) {
+            currentIcon.style.display = 'none';
+            if (currentPopup) currentPopup.style.display = 'none';
+            return;
         } else {
-            // Standard single-line input: Center vertically
-            iconTop = window.scrollY + currentRect.top + (currentRect.height - iconSize) / 2;
+            currentIcon.style.display = 'flex';
+            if (currentPopup) currentPopup.style.display = 'block';
         }
         
-        // Sit explicitly beside Quillbot seamlessly
-        let iconLeft = window.scrollX + currentRect.right - iconSize - 16;
+        let visualTop;
+        if (currentRect.height > 60) {
+            visualTop = currentRect.bottom - iconSize - 6;
+        } else {
+            visualTop = currentRect.top + (currentRect.height - iconSize) / 2;
+        }
         
+        let visualLeft = currentRect.right - iconSize - 16;
         if (currentRect.width < iconSize + 50) {
-            iconLeft = window.scrollX + currentRect.left + (currentRect.width - iconSize) / 2;
+            visualLeft = currentRect.left + (currentRect.width - iconSize) / 2;
         }
         
-        currentIcon.style.top = `${iconTop}px`;
-        currentIcon.style.left = `${iconLeft}px`;
+        // Offset wrapper to center visual icon
+        let wrapperTop = visualTop - offset;
+        let wrapperLeft = visualLeft - offset;
+        
+        if (!isFixedSticky) {
+            wrapperTop += window.scrollY;
+            wrapperLeft += window.scrollX;
+        }
+        
+        currentIcon.style.top = `${wrapperTop}px`;
+        currentIcon.style.left = `${wrapperLeft}px`;
+        
+        if (currentPopup && typeof currentPopup._mtrUpdatePosition === 'function') {
+            currentPopup._mtrUpdatePosition();
+        }
     };
 
     updatePosition();
+    currentIcon._mtrUpdatePosition = updatePosition;
     
     currentIconObserver = new ResizeObserver(() => updatePosition());
     currentIconObserver.observe(target);
 
     currentIcon.onmouseover = () => {
-        currentIcon.style.opacity = '1';
-        currentIcon.style.transform = 'scale(1)';
+        visualIcon.style.opacity = '1';
+        visualIcon.style.transform = 'scale(1)';
     };
     
     currentIcon.onmouseout = () => {
         if (!currentPopup) {
-            currentIcon.style.opacity = '0.85';
-            currentIcon.style.transform = 'scale(0.65)';
+            visualIcon.style.opacity = '0.85';
+            visualIcon.style.transform = 'scale(0.8)';
         }
     };
 
@@ -687,9 +1505,13 @@ function showFloatingIcon(target, history) {
             const storageKey = 'mtr_' + host;
             
             chrome.storage.local.get([storageKey], (result) => {
+                if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+                    return;
+                }
+                if (!result) return;
                 const freshHistory = result[storageKey] || [];
                 const inputId = getContainerIdentifier(target);
-                const fieldHistory = freshHistory.filter(h => h.path === path && h.inputId === inputId);
+                const fieldHistory = freshHistory.filter(h => h && h.path === path && h.inputId === inputId && h.sessionId === _mtrSessionId);
                 showRecoveryPopup(target, fieldHistory, rect);
             });
         } catch (err) {
@@ -698,7 +1520,46 @@ function showFloatingIcon(target, history) {
         }
     };
 
-    document.body.appendChild(currentIcon);
+    const shadow = getOrCreateUiContainer();
+    shadow.appendChild(currentIcon);
+}
+
+function setElementValue(target, text) {
+    if (target.isContentEditable || target.getAttribute('role') === 'textbox') {
+        try {
+            const range = document.createRange();
+            range.selectNodeContents(target);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+        } catch (_) {}
+        
+        try {
+            document.execCommand('selectAll', false, null);
+        } catch (_) {}
+        
+        const success = document.execCommand('insertText', false, text);
+        if (!success) {
+            target.innerText = text;
+        }
+    } else {
+        try {
+            const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(target), 'value').set;
+            setter.call(target, text);
+        } catch (_) {
+            target.value = text;
+        }
+    }
+}
+
+function restoreText(target, text) {
+    if (!target) return;
+    target.focus();
+    
+    setElementValue(target, text);
+    
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
 function showRecoveryPopup(target, history, rect) {
@@ -708,89 +1569,202 @@ function showRecoveryPopup(target, history, rect) {
     if (currentIcon) currentIcon.style.display = 'none';
 
     const popupWidth = 280;
+    const isFixedSticky = isFixedOrSticky(target);
+    const isDark = isDarkModeActive(target);
     
-    // Boundary Detection for Screen X axis (Anchoring firmly to the Floating Icon's right flank)
-    let leftPos = window.scrollX + iconRect.right - popupWidth;
-    if (leftPos < window.scrollX + 10) leftPos = window.scrollX + 10;
-    if (leftPos + popupWidth > window.innerWidth + window.scrollX - 20) {
-        leftPos = window.innerWidth + window.scrollX - popupWidth - 20;
+    const theme = {
+        bg: isDark ? '#1E293B' : '#F8FAFC',
+        border: isDark ? '#334155' : '#E2E8F0',
+        entryBg: isDark ? '#0F172A' : '#FFFFFF',
+        textMain: isDark ? '#F1F5F9' : '#1E293B',
+        textMuted: isDark ? '#94A3B8' : '#64748B',
+        accent: isDark ? '#60A5FA' : '#2563EB',
+        entryHoverBorder: isDark ? '#475569' : '#CBD5E1',
+        entryHoverShadow: isDark ? '0 4px 12px rgba(0,0,0,0.3)' : '0 4px 8px -2px rgba(0,0,0,0.05)',
+        entryShadow: isDark ? '0 1px 3px rgba(0,0,0,0.2)' : '0 1px 2px rgba(0,0,0,0.02)'
+    };
+    
+    let leftPos = iconRect.right - popupWidth;
+    if (!isFixedSticky) {
+        leftPos += window.scrollX;
+    }
+    
+    if (isFixedSticky) {
+        if (leftPos < 10) leftPos = 10;
+        if (leftPos + popupWidth > window.innerWidth - 20) {
+            leftPos = window.innerWidth - popupWidth - 20;
+        }
+    } else {
+        if (leftPos < window.scrollX + 10) leftPos = window.scrollX + 10;
+        if (leftPos + popupWidth > window.innerWidth + window.scrollX - 20) {
+            leftPos = window.innerWidth + window.scrollX - popupWidth - 20;
+        }
     }
 
     currentPopup = document.createElement('div');
     currentPopup.style.cssText = `
-        position: absolute !important; left: ${leftPos}px !important; opacity: 0 !important;
+        position: ${isFixedSticky ? 'fixed' : 'absolute'} !important; left: ${leftPos}px !important; opacity: 0 !important;
         width: ${popupWidth}px !important; max-height: 240px !important; overflow-y: auto !important;
-        background: #F8FAFC !important; border: 1px solid #E2E8F0 !important; border-radius: 8px !important;
-        box-shadow: 0 10px 25px -5px rgba(0,0,0,0.1), 0 8px 10px -6px rgba(0,0,0,0.1) !important; z-index: 2147483647 !important;
+        background: ${theme.bg} !important; border: 1px solid ${theme.border} !important; border-radius: 8px !important;
+        box-shadow: 0 10px 25px -5px rgba(0,0,0,0.2), 0 8px 10px -6px rgba(0,0,0,0.2) !important; z-index: 2147483647 !important;
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; padding: 10px !important;
         transition: opacity 0.1s ease-in !important;
+        overscroll-behavior: contain !important;
+        box-sizing: border-box !important;
+        margin: 0 !important;
+        pointer-events: auto !important;
     `;
+    currentPopup.setAttribute('role', 'dialog');
+    currentPopup.setAttribute('aria-label', 'Recovered text entries');
 
     history.forEach(item => {
         const entry = document.createElement('div');
         const timeStr = new Date(item.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
         const dateStr = new Date(item.timestamp).toLocaleDateString([], {month: 'short', day: 'numeric'});
         
-        entry.innerHTML = `
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                <span style="font-size: 10px; font-weight: 700; color: #2563EB; text-transform: uppercase;">Mitraphix Recovery</span>
-                <span style="font-size: 10px; color: #64748B; font-weight: 500;">${dateStr}, ${timeStr}</span>
-            </div>
-            <div style="font-size: 12px; color: #1E293B; line-height: 1.4; white-space: pre-wrap; word-break: break-word;">
-                ${item.text.replace(/</g, "&lt;").replace(/>/g, "&gt;")}
-            </div>
-        `;
+        const headerDiv = document.createElement('div');
+        headerDiv.style.cssText = 'display: flex !important; justify-content: space-between !important; align-items: center !important; margin: 0 0 6px 0 !important; padding: 0 !important; background: transparent !important; border: none !important; width: 100% !important; box-sizing: border-box !important;';
+        
+        const titleSpan = document.createElement('span');
+        titleSpan.style.cssText = `font-size: 10px !important; font-weight: 700 !important; color: ${theme.accent} !important; text-transform: uppercase !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important;`;
+        titleSpan.textContent = 'Mitraphix Recovery';
+        
+        const timeSpan = document.createElement('span');
+        timeSpan.style.cssText = `font-size: 10px !important; color: ${theme.textMuted} !important; font-weight: 500 !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important;`;
+        timeSpan.textContent = `${dateStr}, ${timeStr}`;
+        
+        headerDiv.appendChild(titleSpan);
+        headerDiv.appendChild(timeSpan);
+        
+        const textDiv = document.createElement('div');
+        textDiv.style.cssText = `font-size: 12px !important; color: ${theme.textMain} !important; line-height: 1.4 !important; white-space: pre-wrap !important; word-break: break-word !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important; text-align: left !important; box-sizing: border-box !important;`;
+        textDiv.textContent = item.text;
+        
+        entry.appendChild(headerDiv);
+        entry.appendChild(textDiv);
         
         entry.style.cssText = `
-            background: #FFFFFF !important; border: 1px solid #E2E8F0 !important; border-radius: 6px !important;
-            padding: 10px !important; margin-bottom: 8px !important; cursor: pointer !important;
-            transition: all 0.2s ease !important; box-shadow: 0 1px 2px rgba(0,0,0,0.02) !important;
+            display: block !important; box-sizing: border-box !important; width: auto !important; height: auto !important;
+            background: ${theme.entryBg} !important; border: 1px solid ${theme.border} !important; border-radius: 6px !important;
+            padding: 10px !important; margin: 0 0 8px 0 !important; cursor: pointer !important; text-align: left !important;
+            transition: all 0.2s ease !important; box-shadow: ${theme.entryShadow} !important;
         `;
         
+        entry.setAttribute('role', 'button');
+        entry.setAttribute('tabindex', '0');
+        entry.setAttribute('aria-label', `Recover text from ${dateStr} at ${timeStr}: ${item.text.slice(0, 50)}`);
+        
+        entry.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                entry.click();
+            }
+        });
+        
         entry.onmouseover = () => {
-            entry.style.borderColor = '#CBD5E1';
+            entry.style.borderColor = theme.entryHoverBorder;
             entry.style.transform = 'translateY(-1px)';
-            entry.style.boxShadow = '0 4px 8px -2px rgba(0,0,0,0.05)';
+            entry.style.boxShadow = theme.entryHoverShadow;
         };
         entry.onmouseout = () => {
-            entry.style.borderColor = '#E2E8F0';
+            entry.style.borderColor = theme.border;
             entry.style.transform = 'none';
-            entry.style.boxShadow = '0 1px 2px rgba(0,0,0,0.02)';
+            entry.style.boxShadow = theme.entryShadow;
         };
 
         entry.addEventListener('click', () => {
-            target.focus();
-            if (target.isContentEditable || target.getAttribute('role') === 'textbox') {
-                const success = document.execCommand('insertText', false, item.text);
-                if (!success) {
-                    target.innerText = item.text;
-                }
-            } else {
-                target.value = item.text;
-            }
-            
-            target.dispatchEvent(new Event('input', { bubbles: true }));
-            target.dispatchEvent(new Event('change', { bubbles: true }));
+            restoreText(target, item.text);
             removeRecoveryUI();
         });
 
         currentPopup.appendChild(entry);
     });
 
-    document.body.appendChild(currentPopup);
-    
-    // Mathematical Vertical Bounds Calculation relative to EXACT rendered height
-    const popupHeight = currentPopup.offsetHeight;
-    let finalTopPos;
-    
-    // If there is plenty of space below, OR if the space below is still technically larger than space above
-    if (window.innerHeight - iconRect.bottom >= popupHeight + 10 || window.innerHeight - iconRect.bottom > iconRect.top) {
-        finalTopPos = window.scrollY + iconRect.bottom + 8; // Draw securely below
+    const shadow = getOrCreateUiContainer();
+    shadow.appendChild(currentPopup);
+
+    const entries = Array.from(currentPopup.querySelectorAll('[role="button"]'));
+    if (entries.length > 0) {
+        currentPopup.addEventListener('keydown', (e) => {
+            if (e.key === 'Tab') {
+                const first = entries[0];
+                const last = entries[entries.length - 1];
+                const activeEl = shadow.activeElement;
+                if (e.shiftKey) {
+                    if (activeEl === first) {
+                        e.preventDefault();
+                        last.focus();
+                    }
+                } else {
+                    if (activeEl === last) {
+                        e.preventDefault();
+                        first.focus();
+                    }
+                }
+            }
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                removeRecoveryUI();
+                target.focus();
+            }
+        });
+        
+        requestAnimationFrame(() => {
+            entries[0].focus();
+        });
     } else {
-        finalTopPos = window.scrollY + iconRect.top - popupHeight - 8; // Draw securely above
+        currentPopup.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                removeRecoveryUI();
+                target.focus();
+            }
+        });
     }
     
-    currentPopup.style.top = `${finalTopPos}px`;
+    const updatePopupPosition = () => {
+        if (!currentPopup || !target || !target.isConnected) {
+            removeRecoveryUI();
+            return;
+        }
+        // Use target rect if currentIcon is hidden (display: none) to prevent all-zeros bounding rect
+        const refRect = (currentIcon && currentIcon.style.display !== 'none') ? currentIcon.getBoundingClientRect() : target.getBoundingClientRect();
+        
+        let leftPos = refRect.right - popupWidth;
+        if (!isFixedSticky) {
+            leftPos += window.scrollX;
+        }
+        if (isFixedSticky) {
+            if (leftPos < 10) leftPos = 10;
+            if (leftPos + popupWidth > window.innerWidth - 20) {
+                leftPos = window.innerWidth - popupWidth - 20;
+            }
+        } else {
+            if (leftPos < window.scrollX + 10) leftPos = window.scrollX + 10;
+            if (leftPos + popupWidth > window.innerWidth + window.scrollX - 20) {
+                leftPos = window.innerWidth + window.scrollX - popupWidth - 20;
+            }
+        }
+
+        const popupHeight = currentPopup.offsetHeight || 120;
+        let finalTopPos;
+        
+        if (window.innerHeight - refRect.bottom >= popupHeight + 10 || window.innerHeight - refRect.bottom > refRect.top) {
+            finalTopPos = refRect.bottom + 8; // Draw securely below
+        } else {
+            finalTopPos = refRect.top - popupHeight - 8; // Draw securely above
+        }
+        
+        if (!isFixedSticky) {
+            finalTopPos += window.scrollY;
+        }
+        
+        currentPopup.style.left = `${leftPos}px`;
+        currentPopup.style.top = `${finalTopPos}px`;
+    };
+
+    updatePopupPosition();
+    currentPopup._mtrUpdatePosition = updatePopupPosition;
     currentPopup.style.opacity = '1';
 }
 
@@ -803,38 +1777,64 @@ function removeRecoveryUI() {
     if (currentPopup) { currentPopup.remove(); currentPopup = null; }
 }
 
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    if (request.action === 'restore-last' && activeInput) {
+function handleMtrMessage(request, sender, sendResponse) {
+    if (request.action === 'restore-last') {
         try {
-            const host = getEffectiveHost();
-            const path = getEffectivePath();
-            const storageKey = 'mtr_' + host;
-            
-            chrome.storage.local.get([storageKey], (result) => {
-                const history = result[storageKey] || [];
-                const inputId = getContainerIdentifier(activeInput);
-                const entry = history.find(h => h.path === path && h.inputId === inputId);
-                
-                if (entry) {
-                    activeInput.focus();
-                    if (activeInput.isContentEditable || activeInput.getAttribute('role') === 'textbox') {
-                        const success = document.execCommand('insertText', false, entry.text);
-                        if (!success) activeInput.innerText = entry.text;
-                    } else {
-                        activeInput.value = entry.text;
+            _mtrUrlReady.then(() => {
+                if (!isContextValid()) return;
+                let targetInput = activeInput;
+                if (!targetInput || !targetInput.isConnected) {
+                    const deepActive = getDeepActiveElement();
+                    if (deepActive && isEditableElement(deepActive)) {
+                        targetInput = getEditingContainer(deepActive) || deepActive;
                     }
-                    
-                    activeInput.dispatchEvent(new Event('input', { bubbles: true }));
-                    activeInput.dispatchEvent(new Event('change', { bubbles: true }));
-                    removeRecoveryUI();
                 }
+                if (!targetInput || !targetInput.isConnected) return;
+
+                const host = getEffectiveHost();
+                const path = getEffectivePath();
+                const storageKey = 'mtr_' + host;
+                
+                chrome.storage.local.get([storageKey, 'mtr_settings'], (result) => {
+                    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+                        return;
+                    }
+                    if (!result) return;
+                    const settings = result['mtr_settings'];
+                    if (settings) {
+                        if (settings.enabled === false) return;
+                        if (isDomainBlacklisted(host, settings.blacklist)) return;
+                    }
+
+                    const history = result[storageKey] || [];
+                    const inputId = getContainerIdentifier(targetInput);
+                    const entry = history.find(h => h && h.path === path && h.inputId === inputId && h.sessionId === _mtrSessionId);
+                    
+                    if (entry) {
+                        restoreText(targetInput, entry.text);
+                        removeRecoveryUI();
+                    }
+                });
             });
         } catch (err) { console.error('MTR Error during restore:', err); }
     }
-});
+}
+chrome.runtime.onMessage.addListener(handleMtrMessage);
+document.addEventListener('mtr-shadow-attached', handleMtrShadowAttached, true);
 
-// Force flush immediately on tab close or page exit
-document.addEventListener('visibilitychange', () => {
+function handleMtrShadowAttached(e) {
+    if (!isContextValid()) return;
+    try {
+        const host = e.target;
+        if (host && host.shadowRoot) {
+            attachShadowListeners(host.shadowRoot);
+        }
+    } catch (_) {}
+}
+
+function handleMtrVisibilityChange() {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
     if (document.visibilityState === 'hidden' && activeInput && typingTimer) {
         try {
             clearTimeout(typingTimer);
@@ -849,4 +1849,52 @@ document.addEventListener('visibilitychange', () => {
             }
         } catch (err) {}
     }
-});
+}
+document.addEventListener('visibilitychange', handleMtrVisibilityChange);
+
+function handleMtrWindowBlur() {
+    if (!isContextValid()) return;
+    removeRecoveryUI();
+}
+window.addEventListener('blur', handleMtrWindowBlur);
+
+function handleMtrSubmit(e) {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
+    try {
+        const form = e.target;
+        if (form && typeof form.querySelectorAll === 'function') {
+            const editables = form.querySelectorAll(EDITABLE_SELECTOR);
+            editables.forEach(el => {
+                const container = getEditingContainer(el) || el;
+                triggerImmediateSave(container);
+            });
+        }
+    } catch (_) {}
+}
+document.addEventListener('submit', handleMtrSubmit, true);
+
+function handleMtrReset(e) {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
+    try {
+        const form = e.target;
+        if (form && typeof form.querySelectorAll === 'function') {
+            const editables = form.querySelectorAll(EDITABLE_SELECTOR);
+            editables.forEach(el => {
+                const container = getEditingContainer(el) || el;
+                container.dataset.mtrCleared = 'true';
+            });
+        }
+    } catch (_) {}
+}
+document.addEventListener('reset', handleMtrReset, true);
+
+function handleMtrBeforeUnload() {
+    if (!isContextValid()) return;
+    if (isExtensionBlocked()) return;
+    if (activeInput) {
+        triggerImmediateSave(activeInput);
+    }
+}
+window.addEventListener('beforeunload', handleMtrBeforeUnload);

@@ -1,6 +1,6 @@
 /**
  * Mitraphix Type Recovery — popup.js
- * Version: 1.2.0
+ * Version: 1.2.2
  */
 
 (function () {
@@ -21,7 +21,7 @@
 
   function isExtensionAlive() {
     try {
-      return !!(chrome && chrome.runtime && chrome.runtime.id);
+      return !!(chrome && chrome.runtime && chrome.runtime.id && chrome.storage && chrome.storage.local);
     } catch (_) {
       return false;
     }
@@ -234,6 +234,7 @@
     const existing = document.querySelector('.confirm-overlay');
     if (existing) existing.remove();
 
+    const triggerElement = document.activeElement;
     const overlay = el('div', 'confirm-overlay');
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
@@ -249,27 +250,56 @@
 
     const actions = el('div', 'confirm-actions');
 
+    const closeConfirm = () => {
+      overlay.remove();
+      if (triggerElement && typeof triggerElement.focus === 'function') {
+        triggerElement.focus();
+      }
+    };
+
     const btnCancel = el('button', 'btn-cancel');
     btnCancel.type = 'button';
     btnCancel.appendChild(text('Cancel'));
-    btnCancel.addEventListener('click', () => overlay.remove());
+    btnCancel.addEventListener('click', closeConfirm);
 
     const btnConfirm = el('button', 'btn-confirm-wipe');
     btnConfirm.type = 'button';
     btnConfirm.appendChild(text('Wipe All'));
     btnConfirm.addEventListener('click', () => {
-      overlay.remove();
+      closeConfirm();
       onConfirm();
     });
 
     overlay.addEventListener('click', (e) => {
-      if (e.target === overlay) overlay.remove();
+      if (e.target === overlay) closeConfirm();
     });
 
     const onKey = (e) => {
-      if (e.key === 'Escape') { overlay.remove(); document.removeEventListener('keydown', onKey); }
+      if (e.key === 'Escape') {
+        closeConfirm();
+        document.removeEventListener('keydown', onKey);
+      }
     };
     document.addEventListener('keydown', onKey);
+
+    const focusable = [btnCancel, btnConfirm];
+    overlay.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      }
+    });
 
     actions.appendChild(btnCancel);
     actions.appendChild(btnConfirm);
@@ -283,11 +313,15 @@
   }
 
   function showEditModal(data, storageKey) {
+    const triggerElement = document.activeElement;
     const modal = document.createElement('div');
     modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:2147483648;display:flex;align-items:center;justify-content:center;';
 
     const modalBox = document.createElement('div');
     modalBox.style.cssText = 'background:var(--card-bg, #fff);border-radius:10px;padding:20px;width:380px;max-width:90%;box-shadow:0 10px 25px rgba(0,0,0,0.2);';
+    modalBox.setAttribute('role', 'dialog');
+    modalBox.setAttribute('aria-modal', 'true');
+    modalBox.setAttribute('aria-label', 'Edit Text');
 
     const title = document.createElement('h3');
     title.textContent = 'Edit Text';
@@ -295,8 +329,12 @@
 
     const textarea = document.createElement('textarea');
     textarea.value = data.text;
-    textarea.style.cssText = 'width:100%;height:150px;padding:10px;border:1px solid var(--border, #E2E8F0);border-radius:6px;font-size:13px;font-family:inherit;resize:vertical;margin-bottom:12px;';
-    textarea.focus();
+    textarea.style.cssText = 'width:100%;height:150px;padding:10px;border:1px solid var(--border, #E2E8F0);border-radius:6px;font-size:13px;font-family:inherit;resize:vertical;margin-bottom:6px;';
+    textarea.setAttribute('aria-label', 'Text content');
+
+    const warning = document.createElement('div');
+    warning.style.cssText = 'font-size:11px;color:#EF4444;margin-bottom:6px;display:none;font-weight:500;';
+    warning.textContent = 'Text content cannot be empty';
 
     const charCount = document.createElement('div');
     charCount.style.cssText = 'font-size:11px;color:var(--text-muted, #64748B);text-align:right;margin-bottom:12px;';
@@ -304,15 +342,24 @@
 
     textarea.addEventListener('input', () => {
       charCount.textContent = textarea.value.length + ' characters';
+      warning.style.display = 'none';
+      textarea.style.borderColor = 'var(--border, #E2E8F0)';
     });
 
     const btnGroup = document.createElement('div');
     btnGroup.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;';
 
+    const closeModal = () => {
+      modal.remove();
+      if (triggerElement && typeof triggerElement.focus === 'function') {
+        triggerElement.focus();
+      }
+    };
+
     const btnCancel = document.createElement('button');
     btnCancel.textContent = 'Cancel';
     btnCancel.style.cssText = 'padding:8px 16px;border:1px solid var(--border, #E2E8F0);border-radius:6px;background:var(--bg, #F8FAFC);cursor:pointer;font-size:12px;font-weight:600;';
-    btnCancel.onclick = () => modal.remove();
+    btnCancel.onclick = closeModal;
 
     const btnCopy = document.createElement('button');
     btnCopy.textContent = 'Copy';
@@ -324,43 +371,73 @@
       });
     };
 
+    const saveAction = () => {
+      const newText = textarea.value.trim();
+      if (newText) {
+        updateEntry(data, storageKey, newText, modal, triggerElement);
+      } else {
+        warning.style.display = 'block';
+        textarea.style.borderColor = '#EF4444';
+      }
+    };
+
     const btnSave = document.createElement('button');
     btnSave.textContent = 'Save';
     btnSave.style.cssText = 'padding:8px 16px;border:none;border-radius:6px;background:#2563EB;color:white;cursor:pointer;font-size:12px;font-weight:600;';
-    btnSave.onclick = () => {
-      const newText = textarea.value.trim();
-      if (newText) {
-        updateEntry(data, storageKey, newText, modal);
-      }
-    };
+    btnSave.onclick = saveAction;
 
     btnGroup.appendChild(btnCancel);
     btnGroup.appendChild(btnCopy);
     btnGroup.appendChild(btnSave);
     modalBox.appendChild(title);
     modalBox.appendChild(textarea);
+    modalBox.appendChild(warning);
     modalBox.appendChild(charCount);
     modalBox.appendChild(btnGroup);
     modal.appendChild(modalBox);
     document.body.appendChild(modal);
 
     modal.onclick = (e) => {
-      if (e.target === modal) modal.remove();
+      if (e.target === modal) closeModal();
     };
 
-    textarea.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') modal.remove();
-      if (e.key === 'Enter' && e.ctrlKey) {
-        const newText = textarea.value.trim();
-        if (newText) {
-          updateEntry(data, storageKey, newText, modal);
+    const focusableElements = [textarea, btnCancel, btnCopy, btnSave];
+    modal.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        const first = focusableElements[0];
+        const last = focusableElements[focusableElements.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
         }
       }
+      if (e.key === 'Escape') {
+        closeModal();
+      }
+    });
+
+    textarea.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.ctrlKey) {
+        saveAction();
+      }
+    });
+
+    requestAnimationFrame(() => {
+      textarea.focus();
     });
   }
 
-  function updateEntry(data, storageKey, newText, modal) {
+  function updateEntry(data, storageKey, newText, modal, triggerElement) {
+    if (!isExtensionAlive()) return;
     chrome.storage.local.get([storageKey], (result) => {
+      if (!isExtensionAlive()) return;
       if (chrome.runtime.lastError) return;
 
       let history = Array.isArray(result[storageKey]) ? result[storageKey] : [];
@@ -372,7 +449,11 @@
       if (index !== -1) {
         history[index].text = newText;
         chrome.storage.local.set({ [storageKey]: history }, () => {
+          if (!isExtensionAlive()) return;
           modal.remove();
+          if (triggerElement && typeof triggerElement.focus === 'function') {
+            triggerElement.focus();
+          }
           loadDashboardData();
         });
       }
@@ -393,7 +474,7 @@
 
     if (isDuplicate) {
       const badge = el('span', 'duplicate-badge');
-      badge.style.cssText = 'font-size:9px !important;font-weight:600 !important;color:#F59E0B !important;background:#FEF3C7 !important;padding:2px 6px !important;border-radius:10px !important;margin-right:6px !important;';
+      badge.style.cssText = 'font-size:9px !important;font-weight:600 !important;color:var(--warning) !important;background:var(--warning-bg) !important;border:1px solid var(--border) !important;padding:2px 6px !important;border-radius:10px !important;margin-right:6px !important;';
       badge.textContent = 'Similar';
       domainSpan.appendChild(badge);
     }
@@ -428,6 +509,8 @@
 
     domainSpan.appendChild(globeSvg);
     domainSpan.appendChild(text(formatUrl(data.domain, data.path)));
+
+
 
     const meta = el('div', 'item-meta');
     const timeSpan = el('span', 'time');
@@ -529,7 +612,7 @@
       let history = Array.isArray(result[storageKey]) ? result[storageKey] : [];
 
       history = history.filter(item =>
-        !(item.timestamp === data.timestamp && item.text === data.text)
+        item && !(item.timestamp === data.timestamp && item.text === data.text)
       );
 
       const save = (cb) => {
@@ -548,10 +631,15 @@
         cardEl.style.transform = 'translateX(8px)';
         cardEl.style.maxHeight = cardEl.offsetHeight + 'px';
         requestAnimationFrame(() => {
-          cardEl.style.maxHeight = '0';
-          cardEl.style.marginBottom = '0';
-          cardEl.style.paddingTop = '0';
-          cardEl.style.paddingBottom = '0';
+          requestAnimationFrame(() => {
+            cardEl.style.maxHeight = '0';
+            cardEl.style.marginBottom = '0';
+            cardEl.style.paddingTop = '0';
+            cardEl.style.paddingBottom = '0';
+            cardEl.style.borderTopWidth = '0';
+            cardEl.style.borderBottomWidth = '0';
+            cardEl.style.borderColor = 'transparent';
+          });
         });
         setTimeout(() => {
           cardEl.remove();
@@ -573,6 +661,7 @@
     showLoading();
 
     chrome.storage.local.get(null, (items) => {
+      if (!isExtensionAlive()) return;
       if (chrome.runtime.lastError) {
         showError('Could not load saved data: ' + chrome.runtime.lastError.message);
         return;
@@ -652,10 +741,12 @@
       }
 
       chrome.storage.local.remove(keys, () => {
+        if (!isExtensionAlive()) return;
         if (chrome.runtime.lastError) {
           showError('Could not wipe data: ' + chrome.runtime.lastError.message);
           return;
         }
+        allData = [];
         showEmpty();
       });
     });
@@ -672,6 +763,7 @@
         searchInput.value = '';
         searchQuery = '';
         renderList();
+        searchInput.blur();
       }
     });
   }
@@ -686,8 +778,15 @@
     });
   }
 
-  document.addEventListener('DOMContentLoaded', () => {
+  let loaded = false;
+  function init() {
+    if (loaded) return;
+    loaded = true;
     loadDashboardData();
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    init();
     
     var btnSettings = document.getElementById('btnSettings');
     if (btnSettings) {
@@ -695,6 +794,7 @@
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
+        if (!isExtensionAlive()) return;
         var url = chrome.runtime.getURL('settings.html');
         chrome.tabs.create({ url: url });
       });
@@ -702,7 +802,7 @@
   });
 
   if (document.readyState !== 'loading') {
-    loadDashboardData();
+    init();
   }
 
 })();
