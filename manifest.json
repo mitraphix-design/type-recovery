@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mitraphix Type Recovery",
-  "version": "1.2.2",
+  "version": "1.2.5",
   "description": "Securely auto-saves your typed text in the browser to prevent data loss.",
   "permissions": [
     "storage",
@@ -42,15 +42,15 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["mainworld.js"],
-      "run_at": "document_start",
-      "all_frames": true,
-      "match_about_blank": true,
-      "match_origin_as_fallback": true,
-      "world": "MAIN"
-    },
-    {
-      "matches": ["<all_urls>"],
+      "exclude_matches": [
+        "*://*.challenges.cloudflare.com/*",
+        "*://*.recaptcha.net/*",
+        "*://*.google.com/recaptcha/*",
+        "*://*.hcaptcha.com/*",
+        "*://*.arkoselabs.com/*",
+        "*://*.geetest.com/*",
+        "*://*.keycdn.com/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_end",
       "all_frames": true,

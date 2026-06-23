@@ -1,6 +1,6 @@
 /**
  * Mitraphix Type Recovery — popup.js
- * Version: 1.2.2
+ * Version: 1.2.5
  */
 
 (function () {

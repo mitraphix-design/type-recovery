@@ -4,6 +4,7 @@ let currentIcon = null;
 let currentPopup = null;
 let activeInput = null;
 let currentIconObserver = null;
+let positionLoopId = null;
 const _mtrObservedRoots = new WeakSet();
 const _mtrBoundRefs = [];
 const _mtrObservedRootRefs = [];
@@ -143,7 +144,6 @@ function cleanupAllMtr() {
         window.removeEventListener('beforeunload', handleMtrBeforeUnload);
         chrome.runtime.onMessage.removeListener(handleMtrMessage);
         chrome.storage.onChanged.removeListener(handleMtrStorageChange);
-        document.removeEventListener('mtr-shadow-attached', handleMtrShadowAttached, true);
     } catch (_) {}
 }
 
@@ -204,6 +204,29 @@ const _mtrSettingsReady = new Promise(resolve => {
     _mtrSettingsResolveCallback = resolve;
 });
 
+function getMtrShadowRoot(el) {
+    if (!el) return null;
+    if (typeof chrome !== 'undefined' && chrome.dom && chrome.dom.openOrClosedShadowRoot) {
+        try {
+            return chrome.dom.openOrClosedShadowRoot(el);
+        } catch (_) {}
+    }
+    return el.shadowRoot;
+}
+
+function getActiveElementRecursive() {
+    let el = document.activeElement;
+    while (el) {
+        const shadow = getMtrShadowRoot(el);
+        if (shadow && shadow.activeElement) {
+            el = shadow.activeElement;
+        } else {
+            break;
+        }
+    }
+    return el;
+}
+
 const DEFAULT_SETTINGS = {
     enabled: true,
     clipboard: false,
@@ -212,7 +235,7 @@ const DEFAULT_SETTINGS = {
     historyLimit: 10,
     debounce: 1000,
     syncEnabled: false,
-    blacklist: []
+    blacklist: ['paypal.com', 'stripe.com', '1password.com', 'bitwarden.com']
 };
 
 // Load settings on startup and handle dynamic settings changes
@@ -272,20 +295,23 @@ function handleMtrStorageChange(changes, namespace) {
         const storageKey = 'mtr_' + host;
         if (changes[storageKey]) {
             const newHistory = changes[storageKey].newValue || [];
-            if (newHistory.length === 0) {
-                removeRecoveryUI();
-            } else if (activeInput && activeInput.isConnected) {
+            if (activeInput && activeInput.isConnected) {
                 const path = getEffectivePath();
                 const inputId = getContainerIdentifier(activeInput);
-                                const fieldHistory = newHistory.filter(h => h && h.path === path && h.inputId === inputId && h.sessionId === _mtrSessionId);
-                if (fieldHistory.length === 0) {
-                    removeRecoveryUI();
-                } else if (!currentPopup) {
+                const fieldHistory = newHistory.filter(h => h && h.path === path && h.inputId === inputId && h.sessionId === _mtrSessionId);
+                
+                if (currentIcon && currentIcon._mtrTarget === activeInput) {
+                    currentIcon._mtrHistory = fieldHistory;
+                }
+                
+                if (!currentPopup) {
                     showFloatingIcon(activeInput, fieldHistory);
                 } else {
                     const rect = activeInput.getBoundingClientRect();
                     showRecoveryPopup(activeInput, fieldHistory, rect);
                 }
+            } else {
+                removeRecoveryUI();
             }
         }
     }
@@ -319,7 +345,17 @@ function getEffectivePath() {
 function getDeepTarget(e) {
     try {
         const path = e.composedPath && e.composedPath();
-        return (path && path.length > 0) ? path[0] : e.target;
+        let target = (path && path.length > 0) ? path[0] : e.target;
+        if (target && getMtrShadowRoot(target)) {
+            const active = getActiveElementRecursive();
+            if (active && target.contains(active)) {
+                return active;
+            }
+            if (activeInput && target.contains(activeInput)) {
+                return activeInput;
+            }
+        }
+        return target;
     } catch (_) {
         return e.target;
     }
@@ -331,22 +367,38 @@ function handleMtrInput(e) {
     try {
         const container = getEditingContainer(getDeepTarget(e));
         if (container) {
-            removeRecoveryUI(); // Conceal floating UI during active typing
             clearTimeout(typingTimer);
+            typingTimer = null;
+            
             const textValue = container.isContentEditable || container.getAttribute('role') === 'textbox' 
                 ? (container.innerText || container.textContent) 
                 : container.value;
-            const text = textValue ? textValue.toString().trim() : '';
+            const text = textValue ? textValue.toString().replace(/[\u200B-\u200D\uFEFF]/g, '').trim() : '';
             
             if (text.length === 0) {
+                if (currentIcon && typeof currentIcon._mtrSetTypingState === 'function') {
+                    currentIcon._mtrSetTypingState(false);
+                }
                 container.dataset.mtrCleared = 'true';
-            } else if (text.length >= 3) {
-                const wasCleared = container.dataset.mtrCleared === 'true';
+                if (currentIcon && typeof currentIcon._mtrUpdatePosition === 'function') {
+                    currentIcon._mtrUpdatePosition();
+                }
+            } else {
+                if (currentIcon && typeof currentIcon._mtrSetTypingState === 'function') {
+                    currentIcon._mtrSetTypingState(true);
+                }
                 typingTimer = setTimeout(() => {
                     if (!isContextValid()) return;
-                    typingTimer = null; // Mark as safely executed!
-                    container.dataset.mtrCleared = 'false';
-                    saveTypedText(text, container, wasCleared);
+                    typingTimer = null;
+                    if (currentIcon && typeof currentIcon._mtrSetTypingState === 'function') {
+                        currentIcon._mtrSetTypingState(false);
+                    }
+                    
+                    if (text.length >= 3) {
+                        const wasCleared = container.dataset.mtrCleared === 'true';
+                        container.dataset.mtrCleared = 'false';
+                        saveTypedText(text, container, wasCleared);
+                    }
                 }, doneTypingInterval);
             }
         }
@@ -402,13 +454,31 @@ function handleMtrClick(e) {
     try {
         const deepTarget = getDeepTarget(e);
         if (currentPopup && !currentPopup.contains(deepTarget) && deepTarget !== currentIcon && !currentIcon?.contains(deepTarget)) {
-            removeRecoveryUI();
+            currentPopup.remove();
+            currentPopup = null;
+            if (currentIcon) {
+                currentIcon.style.display = 'flex';
+                if (typeof currentIcon._mtrUpdatePosition === 'function') {
+                    currentIcon._mtrUpdatePosition();
+                }
+            }
         }
         
         const container = getEditingContainer(deepTarget);
         if (container && deepTarget !== currentIcon && (!currentPopup || !currentPopup.contains(deepTarget))) {
             activeInput = container;
             checkAndShowIcon(container);
+        } else if (!container && deepTarget !== currentIcon && (!currentPopup || !currentPopup.contains(deepTarget))) {
+            if (currentPopup) {
+                currentPopup.remove();
+                currentPopup = null;
+                if (currentIcon) {
+                    currentIcon.style.display = 'flex';
+                    if (typeof currentIcon._mtrUpdatePosition === 'function') {
+                        currentIcon._mtrUpdatePosition();
+                    }
+                }
+            }
         }
     } catch (err) { 
         if (isContextError(err)) {
@@ -459,9 +529,9 @@ window.addEventListener('resize', handleMtrResize, true);
 function getDeepActiveElement() {
     try {
         let el = document.activeElement;
-        // Chase through open shadow roots
-        while (el && el.shadowRoot && el.shadowRoot.activeElement) {
-            el = el.shadowRoot.activeElement;
+        // Chase through open and closed shadow roots
+        while (el && getMtrShadowRoot(el) && getMtrShadowRoot(el).activeElement) {
+            el = getMtrShadowRoot(el).activeElement;
         }
         // If we stopped at a host element, check if IT is editable
         if (el && !isEditableElement(el)) {
@@ -530,23 +600,39 @@ function handleMtrKeydown(e) {
 
         // Also handle saving: schedule a debounced save for shadow DOM inputs
         if (container) {
-            removeRecoveryUI(); // Conceal floating UI during active typing
             clearTimeout(typingTimer);
-            typingTimer = setTimeout(() => {
-                if (!isContextValid()) return;
-                typingTimer = null;
-                const textValue = container.isContentEditable || container.getAttribute('role') === 'textbox'
-                    ? (container.innerText || container.textContent)
-                    : container.value;
-                const text = textValue ? textValue.toString().trim() : '';
-                if (text.length === 0) {
-                    container.dataset.mtrCleared = 'true';
-                } else if (text.length >= 3) {
-                    const wasCleared = container.dataset.mtrCleared === 'true';
-                    container.dataset.mtrCleared = 'false';
-                    saveTypedText(text, container, wasCleared);
+            typingTimer = null;
+            
+            const textValue = container.isContentEditable || container.getAttribute('role') === 'textbox'
+                ? (container.innerText || container.textContent)
+                : container.value;
+            const text = textValue ? textValue.toString().replace(/[\u200B-\u200D\uFEFF]/g, '').trim() : '';
+            
+            if (text.length === 0) {
+                if (currentIcon && typeof currentIcon._mtrSetTypingState === 'function') {
+                    currentIcon._mtrSetTypingState(false);
                 }
-            }, doneTypingInterval);
+                container.dataset.mtrCleared = 'true';
+                if (currentIcon && typeof currentIcon._mtrUpdatePosition === 'function') {
+                    currentIcon._mtrUpdatePosition();
+                }
+            } else {
+                if (currentIcon && typeof currentIcon._mtrSetTypingState === 'function') {
+                    currentIcon._mtrSetTypingState(true);
+                }
+                typingTimer = setTimeout(() => {
+                    if (!isContextValid()) return;
+                    typingTimer = null;
+                    if (currentIcon && typeof currentIcon._mtrSetTypingState === 'function') {
+                        currentIcon._mtrSetTypingState(false);
+                    }
+                    if (text.length >= 3) {
+                        const wasCleared = container.dataset.mtrCleared === 'true';
+                        container.dataset.mtrCleared = 'false';
+                        saveTypedText(text, container, wasCleared);
+                    }
+                }, doneTypingInterval);
+            }
         }
     } catch (err) {
         if (isContextError(err)) {
@@ -617,22 +703,37 @@ function handleBoundInput(e) {
         const el = e.currentTarget || e.target;
         const container = getEditingContainer(el) || el;
         activeInput = container;
-        removeRecoveryUI(); // Conceal floating UI during active typing
         clearTimeout(typingTimer);
+        typingTimer = null;
+        
         const textValue = container.isContentEditable || (container.getAttribute && container.getAttribute('role') === 'textbox')
             ? (container.innerText || container.textContent)
             : container.value;
-        const text = textValue ? textValue.toString().trim() : '';
+        const text = textValue ? textValue.toString().replace(/[\u200B-\u200D\uFEFF]/g, '').trim() : '';
 
         if (text.length === 0) {
+            if (currentIcon && typeof currentIcon._mtrSetTypingState === 'function') {
+                currentIcon._mtrSetTypingState(false);
+            }
             container.dataset.mtrCleared = 'true';
-        } else if (text.length >= 3) {
-            const wasCleared = container.dataset.mtrCleared === 'true';
+            if (currentIcon && typeof currentIcon._mtrUpdatePosition === 'function') {
+                currentIcon._mtrUpdatePosition();
+            }
+        } else {
+            if (currentIcon && typeof currentIcon._mtrSetTypingState === 'function') {
+                currentIcon._mtrSetTypingState(true);
+            }
             typingTimer = setTimeout(() => {
                 if (!isContextValid()) return;
                 typingTimer = null;
-                container.dataset.mtrCleared = 'false';
-                saveTypedText(text, container, wasCleared);
+                if (currentIcon && typeof currentIcon._mtrSetTypingState === 'function') {
+                    currentIcon._mtrSetTypingState(false);
+                }
+                if (text.length >= 3) {
+                    const wasCleared = container.dataset.mtrCleared === 'true';
+                    container.dataset.mtrCleared = 'false';
+                    saveTypedText(text, container, wasCleared);
+                }
             }, doneTypingInterval);
         }
     } catch (_) {}
@@ -678,8 +779,9 @@ function scanTree(root) {
         if (isEditableElement(root)) {
             bindEditableElement(root);
         }
-        if (root.shadowRoot) {
-            attachShadowListeners(root.shadowRoot);
+        const rootSR = getMtrShadowRoot(root);
+        if (rootSR) {
+            attachShadowListeners(rootSR);
         }
     } else if (root instanceof ShadowRoot) {
         if (root.host && root.host.nodeType === Node.ELEMENT_NODE) {
@@ -695,7 +797,7 @@ function scanTree(root) {
             NodeFilter.SHOW_ELEMENT,
             {
                 acceptNode: function(node) {
-                    if (isEditableElement(node) || node.shadowRoot) {
+                    if (isEditableElement(node) || getMtrShadowRoot(node)) {
                         return NodeFilter.FILTER_ACCEPT;
                     }
                     return NodeFilter.FILTER_SKIP;
@@ -709,8 +811,9 @@ function scanTree(root) {
             if (isEditableElement(currentNode)) {
                 bindEditableElement(currentNode);
             }
-            if (currentNode.shadowRoot) {
-                attachShadowListeners(currentNode.shadowRoot);
+            const nodeSR = getMtrShadowRoot(currentNode);
+            if (nodeSR) {
+                attachShadowListeners(nodeSR);
             }
             currentNode = walker.nextNode();
         }
@@ -720,7 +823,8 @@ function scanTree(root) {
             if (root.querySelectorAll) {
                 root.querySelectorAll(EDITABLE_SELECTOR).forEach(bindEditableElement);
                 root.querySelectorAll('*').forEach(el => {
-                    if (el.shadowRoot) attachShadowListeners(el.shadowRoot);
+                    const elSR = getMtrShadowRoot(el);
+                    if (elSR) attachShadowListeners(elSR);
                 });
             }
         } catch (_) {}
@@ -1241,10 +1345,7 @@ function checkAndShowIcon(container) {
                 // ONLY show entries that belong to this EXACT input field in the current session!
                 // Never cross-contaminate recoveries from other forms on the same page or other tabs.
                 const fieldHistory = history.filter(h => h && h.path === path && h.inputId === inputId && h.sessionId === _mtrSessionId);
-                
-                if (fieldHistory.length > 0) {
-                    showFloatingIcon(container, fieldHistory);
-                }
+                showFloatingIcon(container, fieldHistory);
             });
         });
     } catch (err) {
@@ -1333,6 +1434,47 @@ function isElementInvisible(el) {
     return false;
 }
 
+function getVisibleIntersection(el) {
+    if (!el) return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+    const rect = el.getBoundingClientRect();
+    const visibleRect = {
+        top: rect.top,
+        bottom: rect.bottom,
+        left: rect.left,
+        right: rect.right,
+        width: rect.width,
+        height: rect.height
+    };
+    
+    // 1. Intersect with viewport
+    visibleRect.top = Math.max(visibleRect.top, 0);
+    visibleRect.bottom = Math.min(visibleRect.bottom, window.innerHeight);
+    visibleRect.left = Math.max(visibleRect.left, 0);
+    visibleRect.right = Math.min(visibleRect.right, window.innerWidth);
+    
+    // 2. Intersect with scrollable parents
+    let parent = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+    while (parent && parent !== document.body && parent !== document.documentElement) {
+        try {
+            const style = window.getComputedStyle(parent);
+            if (style.overflow === 'hidden' || style.overflow === 'auto' || style.overflow === 'scroll' ||
+                style.overflowX === 'hidden' || style.overflowX === 'auto' || style.overflowX === 'scroll' ||
+                style.overflowY === 'hidden' || style.overflowY === 'auto' || style.overflowY === 'scroll') {
+                const parentRect = parent.getBoundingClientRect();
+                visibleRect.top = Math.max(visibleRect.top, parentRect.top);
+                visibleRect.bottom = Math.min(visibleRect.bottom, parentRect.bottom);
+                visibleRect.left = Math.max(visibleRect.left, parentRect.left);
+                visibleRect.right = Math.min(visibleRect.right, parentRect.right);
+            }
+        } catch (_) {}
+        parent = parent.parentElement || (parent.getRootNode && parent.getRootNode().host) || null;
+    }
+    
+    visibleRect.width = Math.max(0, visibleRect.right - visibleRect.left);
+    visibleRect.height = Math.max(0, visibleRect.bottom - visibleRect.top);
+    return visibleRect;
+}
+
 function getOrCreateUiContainer() {
     if (_mtrUiContainer && _mtrUiContainer.isConnected && _mtrUiContainer.parentElement === document.body) {
         return _mtrShadowRoot;
@@ -1358,9 +1500,200 @@ function getOrCreateUiContainer() {
     return _mtrShadowRoot;
 }
 
+function getActualVisualElement(el) {
+    if (!el) return null;
+    try {
+        let rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && !getMtrShadowRoot(el)) {
+            return el;
+        }
+        
+        let current = el;
+        // Max 5 levels of piercing to prevent loops
+        for (let i = 0; i < 5; i++) {
+            const currentSR = getMtrShadowRoot(current);
+            if (currentSR) {
+                const children = Array.from(currentSR.children);
+                let foundChild = null;
+                for (const child of children) {
+                    if (child.tagName === 'STYLE' || child.tagName === 'LINK') continue;
+                    const r = child.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                        foundChild = child;
+                        break;
+                    }
+                }
+                if (foundChild) {
+                    current = foundChild;
+                } else {
+                    const inner = currentSR.querySelector('svg, button, img, div, span');
+                    if (inner) {
+                        current = inner;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                const children = Array.from(current.children);
+                let foundChild = null;
+                for (const child of children) {
+                    const r = child.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                        foundChild = child;
+                        break;
+                    }
+                }
+                if (foundChild) {
+                    current = foundChild;
+                } else {
+                    break;
+                }
+            }
+            
+            rect = current.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0 && !getMtrShadowRoot(current)) {
+                return current;
+            }
+        }
+        return current;
+    } catch (_) {
+        return el;
+    }
+}
+
+function findGrammarWidgetsInVicinity(target) {
+    const widgets = [];
+    
+    // 1. Check shadow hosts at body level and pierce their shadow DOMs
+    try {
+        const bodyHosts = document.querySelectorAll('quillbot-extension-root, grammarly-extension, grammarly-popups');
+        bodyHosts.forEach(host => {
+            const hostSR = getMtrShadowRoot(host);
+            if (hostSR) {
+                // Find follow widget inside Quillbot shadow DOM
+                const qbWidget = hostSR.querySelector('quillbot-extension-follow-widget') || 
+                                 hostSR.querySelector('[class*="follow-widget"]') ||
+                                 hostSR.querySelector('.quillbot-extension-follow-widget');
+                if (qbWidget) {
+                    widgets.push(qbWidget);
+                }
+                
+                // Find Grammarly button inside Grammarly shadow DOM
+                const grammarlyBtn = hostSR.querySelector('grammarly-button') || 
+                                     hostSR.querySelector('[data-testid="button"]') ||
+                                     hostSR.querySelector('div[class*="button"]');
+                if (grammarlyBtn) {
+                    widgets.push(grammarlyBtn);
+                }
+            } else {
+                widgets.push(host);
+            }
+        });
+    } catch (_) {}
+
+    // 2. Normal selectors near target
+    const selectors = [
+        'quillbot-extension-root',
+        'grammarly-extension',
+        'lt-highlighter',
+        'grammarly-popups',
+        '.lt-gdocs-toolbar',
+        'div[class*="quillbot"]',
+        'div[class*="grammarly"]',
+        'div[class*="languagetool"]',
+        'div[id*="quillbot"]',
+        'div[id*="grammarly"]',
+        'div[id*="languagetool"]'
+    ];
+    
+    let current = target;
+    let levels = 0;
+    while (current && current !== document.body && levels < 5) {
+        for (const selector of selectors) {
+            try {
+                const els = current.querySelectorAll(selector);
+                widgets.push(...els);
+            } catch (_) {}
+            
+            const currentSR = getMtrShadowRoot(current);
+            if (currentSR) {
+                try {
+                    const shadowEls = currentSR.querySelectorAll(selector);
+                    widgets.push(...shadowEls);
+                } catch (_) {}
+            }
+        }
+        
+        let sibling = current.nextElementSibling;
+        while (sibling) {
+            const tag = sibling.tagName.toLowerCase();
+            if (tag.includes('quillbot') || tag.includes('grammarly') || tag.includes('languagetool') || tag === 'lt-highlighter') {
+                widgets.push(sibling);
+            }
+            sibling = sibling.nextElementSibling;
+        }
+        
+        current = current.parentElement || (current.getRootNode && current.getRootNode().host) || null;
+        levels++;
+    }
+    
+    return widgets;
+}
+
+function getGrammarWidgetOffset(target) {
+    const widgets = findGrammarWidgetsInVicinity(target);
+    const targetRect = target.getBoundingClientRect();
+    let maxShift = 0;
+    
+    for (const el of widgets) {
+        try {
+            const visualEl = getActualVisualElement(el);
+            if (!visualEl) continue;
+            const rect = visualEl.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0) continue;
+            
+            // Check if this widget overlaps vertically with the input field
+            const verticalOverlap = Math.min(targetRect.bottom, rect.bottom) > Math.max(targetRect.top, rect.top);
+            if (!verticalOverlap) continue;
+            
+            // Check if this widget is positioned on the right side of the input field
+            const isNearRight = rect.right >= targetRect.right - 120 && rect.left <= targetRect.right + 20;
+            
+            if (isNearRight) {
+                const defaultIconRight = targetRect.right - 10;
+                const desiredIconRight = rect.left - 26;
+                if (desiredIconRight < defaultIconRight) {
+                    const shift = defaultIconRight - desiredIconRight;
+                    maxShift = Math.max(maxShift, shift);
+                }
+            }
+        } catch (_) {}
+    }
+    
+    return maxShift;
+}
+
 function showFloatingIcon(target, history) {
+    if (currentIcon && currentIcon._mtrTarget === target) {
+        currentIcon._mtrHistory = history;
+        const currentRect = target.getBoundingClientRect();
+        const isNarrow = currentRect.width < 160 || currentRect.height < 30;
+        if (typeof currentIcon._mtrUpdateNarrowState === 'function') {
+            currentIcon._mtrUpdateNarrowState(isNarrow);
+        }
+        return;
+    }
+
     removeRecoveryUI();
-    const rect = target.getBoundingClientRect();
+    
+    // Inject padding-right
+    try {
+        if (!target.dataset.mtrOriginalPaddingRight) {
+            const originalPadding = window.getComputedStyle(target).paddingRight;
+            target.dataset.mtrOriginalPaddingRight = originalPadding;
+        }
+        target.style.setProperty('padding-right', '38px', 'important');
+    } catch (_) {}
     
     const iconSize = 26;
     const wrapperSize = 40;
@@ -1371,8 +1704,13 @@ function showFloatingIcon(target, history) {
     const iconBg = isDark ? '#1E293B' : '#FFFFFF';
     const iconBorder = isDark ? '#334155' : '#E2E8F0';
     
+    let currentRect = target.getBoundingClientRect();
+    let isNarrow = currentRect.width < 160 || currentRect.height < 30;
+    
     // Wrapper (touch target area) (Issue 15)
     currentIcon = document.createElement('div');
+    currentIcon._mtrTarget = target;
+    currentIcon._mtrHistory = history;
     currentIcon.style.cssText = `
         position: ${isFixedSticky ? 'fixed' : 'absolute'} !important; 
         width: ${wrapperSize}px !important; 
@@ -1383,7 +1721,6 @@ function showFloatingIcon(target, history) {
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
-        transition: top 0.1s ease, left 0.1s ease !important;
         box-sizing: border-box !important;
         margin: 0 !important;
         padding: 0 !important;
@@ -1404,43 +1741,89 @@ function showFloatingIcon(target, history) {
     // Visual Icon container (nested inside wrapper)
     const visualIcon = document.createElement('div');
     visualIcon.style.cssText = `
-        width: ${iconSize}px !important; 
-        height: ${iconSize}px !important; 
-        background: ${iconBg} !important; 
-        border: 1px solid ${iconBorder} !important;
         border-radius: 50% !important; 
-        box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1), 0 2px 4px -1px rgba(0,0,0,0.06) !important;
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
-        opacity: 0.85 !important;
-        transform: scale(0.8) !important;
-        transform-origin: center !important;
-        transition: opacity 0.2s ease, transform 0.2s ease !important;
+        transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
         box-sizing: border-box !important;
         margin: 0 !important;
         padding: 0 !important;
         line-height: normal !important;
+        transform-origin: center !important;
+        overflow: hidden !important;
     `;
 
     const img = document.createElement('img');
     img.src = chrome.runtime.getURL("icon.png");
-    img.style.cssText = "width: 16px !important; height: 16px !important; object-fit: contain !important; transition: opacity 0.2s ease !important;";
+    img.style.cssText = "width: 16px !important; height: 16px !important; object-fit: contain !important; transition: opacity 0.2s ease, transform 0.2s ease !important; pointer-events: none !important;";
     
     visualIcon.appendChild(img);
     currentIcon.appendChild(visualIcon);
+
+    let isTyping = false;
+    const applyIconState = (hovered) => {
+        let hasText = false;
+        try {
+            const textValue = target.isContentEditable || (target.getAttribute && target.getAttribute('role') === 'textbox')
+                ? (target.innerText || target.textContent)
+                : target.value;
+            const cleanedText = textValue ? textValue.toString().replace(/[\u200B-\u200D\uFEFF]/g, '').trim() : '';
+            hasText = cleanedText.length > 0;
+        } catch (_) {}
+
+        // Always keep physical width/height constant to prevent layout thrashing and enable hardware acceleration
+        visualIcon.style.width = `${iconSize}px`;
+        visualIcon.style.height = `${iconSize}px`;
+
+        if (isTyping && !hovered) {
+            // Render as a brand dot using our logo's brand color (#0F172A on light, #F8FAFC on dark)
+            // Use 3px border so that when scaled down by 0.3, the visual border is exactly 0.9px (looks like a clean 1px border)
+            visualIcon.style.background = isDark ? '#F8FAFC' : '#0F172A';
+            visualIcon.style.border = isDark ? '3px solid #1E293B' : '3px solid #FFFFFF';
+            visualIcon.style.boxShadow = '0 1px 2px rgba(0,0,0,0.2)';
+            visualIcon.style.transform = 'translateY(15px) scale(0.3)';
+            visualIcon.style.opacity = '1';
+            
+            // Smoothly scale/fade logo image
+            img.style.opacity = '0';
+            img.style.transform = 'scale(0)';
+        } else {
+            // Render as a full icon
+            visualIcon.style.background = iconBg;
+            visualIcon.style.border = `1px solid ${iconBorder}`;
+            visualIcon.style.boxShadow = hovered 
+                ? '0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -2px rgba(0,0,0,0.05)'
+                : '0 4px 6px -1px rgba(0,0,0,0.1), 0 2px 4px -1px rgba(0,0,0,0.06)';
+            visualIcon.style.opacity = hovered ? '1' : '0.85';
+            visualIcon.style.transform = hovered ? 'scale(1.05) translateY(0)' : 'scale(1) translateY(0)';
+            
+            // Smoothly restore logo image
+            img.style.opacity = hovered ? '1' : '0.85';
+            img.style.transform = 'scale(1)';
+        }
+    };
+
+    currentIcon._mtrUpdateNarrowState = (narrowVal) => {
+        isNarrow = narrowVal;
+        applyIconState(false);
+    };
+
+    currentIcon._mtrSetTypingState = (typingVal) => {
+        isTyping = typingVal;
+        applyIconState(false);
+    };
 
     const updatePosition = () => {
         if (!currentIcon || !target || !target.isConnected) {
             removeRecoveryUI();
             return;
         }
-        const currentRect = target.getBoundingClientRect();
+        
+        const visibleRect = getVisibleIntersection(target);
         
         // Hide icon if input is scrolled out of viewport bounds, clipped by parent, or invisible
-        if (currentRect.bottom <= 0 || currentRect.top >= window.innerHeight || 
-            currentRect.right <= 0 || currentRect.left >= window.innerWidth || 
-            isClippedByParent(target) || isElementInvisible(target)) {
+        if (visibleRect.width <= 0 || visibleRect.height <= 0 || isElementInvisible(target)) {
             currentIcon.style.display = 'none';
             if (currentPopup) currentPopup.style.display = 'none';
             return;
@@ -1449,16 +1832,75 @@ function showFloatingIcon(target, history) {
             if (currentPopup) currentPopup.style.display = 'block';
         }
         
-        let visualTop;
-        if (currentRect.height > 60) {
-            visualTop = currentRect.bottom - iconSize - 6;
-        } else {
-            visualTop = currentRect.top + (currentRect.height - iconSize) / 2;
+        // Check narrow state dynamically on every position update (e.g. layout sizing changes)
+        const narrowVal = visibleRect.width < 160 || visibleRect.height < 30;
+        if (narrowVal !== isNarrow) {
+            isNarrow = narrowVal;
+            applyIconState(false);
         }
         
-        let visualLeft = currentRect.right - iconSize - 16;
-        if (currentRect.width < iconSize + 50) {
-            visualLeft = currentRect.left + (currentRect.width - iconSize) / 2;
+        let visualTop;
+        let alignedWithWidget = false;
+        try {
+            const widgets = findGrammarWidgetsInVicinity(target);
+            for (const el of widgets) {
+                const visualEl = getActualVisualElement(el);
+                if (visualEl) {
+                    const rect = visualEl.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0) {
+                        const targetRect = target.getBoundingClientRect();
+                        const verticalOverlap = Math.min(targetRect.bottom, rect.bottom) > Math.max(targetRect.top, rect.top);
+                        if (verticalOverlap) {
+                            const widgetCenterY = rect.top + rect.height / 2;
+                            visualTop = widgetCenterY - iconSize / 2;
+                            alignedWithWidget = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (_) {}
+
+        if (!alignedWithWidget) {
+            const isSingleLine = target.tagName === 'INPUT' || visibleRect.height < 40;
+            if (isSingleLine) {
+                visualTop = visibleRect.top + (visibleRect.height - iconSize) / 2;
+            } else {
+                visualTop = visibleRect.bottom - iconSize - 6;
+            }
+        }
+
+        
+        // Compute offset from grammar widgets (Quillbot/Grammarly)
+        const grammarOffset = getGrammarWidgetOffset(target);
+        
+        // Dynamically adjust padding-right to avoid text overlapping the shifted icon
+        try {
+            const desiredPaddingStr = `${Math.max(38, 38 + grammarOffset)}px`;
+            if (target.style.getPropertyValue('padding-right') !== desiredPaddingStr) {
+                target.style.setProperty('padding-right', desiredPaddingStr, 'important');
+            }
+        } catch (_) {}
+        
+        // Detect scrollbar presence
+        let scrollbarOffset = 0;
+        if (target.scrollHeight > target.clientHeight) {
+            scrollbarOffset = 14;
+        }
+        
+        let rightOffset = 10 + grammarOffset + scrollbarOffset;
+        if (visibleRect.width < 160) {
+            rightOffset = 6 + grammarOffset + scrollbarOffset;
+        }
+        
+        let visualLeft = visibleRect.right - iconSize - rightOffset;
+        if (visibleRect.width < iconSize + 20) {
+            visualLeft = visibleRect.left + (visibleRect.width - iconSize) / 2;
+        }
+        
+        // Constraint: keep inside input left boundary
+        if (visualLeft < visibleRect.left + 4) {
+            visualLeft = visibleRect.left + 4;
         }
         
         // Offset wrapper to center visual icon
@@ -1478,21 +1920,69 @@ function showFloatingIcon(target, history) {
         }
     };
 
+    // Setup ResizeObserver (Issue 15)
+    let resizeObserver = null;
+    if (typeof ResizeObserver !== 'undefined') {
+        try {
+            resizeObserver = new ResizeObserver(() => {
+                if (currentIcon && target) {
+                    updatePosition();
+                }
+            });
+            resizeObserver.observe(target);
+            currentIcon._mtrResizeObserver = resizeObserver;
+        } catch (_) {}
+    }
+
+    applyIconState(false);
     updatePosition();
     currentIcon._mtrUpdatePosition = updatePosition;
     
-    currentIconObserver = new ResizeObserver(() => updatePosition());
-    currentIconObserver.observe(target);
+    // Start tracking loop
+    let lastRect = { top: 0, left: 0, width: 0, height: 0 };
+    let lastScroll = { x: 0, y: 0 };
+    let lastTargetVisible = true;
+    const checkPosition = () => {
+        if (!currentIcon || !target || !target.isConnected) {
+            removeRecoveryUI();
+            return;
+        }
+        const rect = target.getBoundingClientRect();
+        const scrollX = window.scrollX;
+        const scrollY = window.scrollY;
+        
+        const visibleRect = getVisibleIntersection(target);
+        const isTargetVisible = visibleRect.width > 0 && visibleRect.height > 0;
+        
+        if (rect.top !== lastRect.top || rect.left !== lastRect.left || 
+            rect.width !== lastRect.width || rect.height !== lastRect.height ||
+            scrollX !== lastScroll.x || scrollY !== lastScroll.y ||
+            isTargetVisible !== lastTargetVisible) {
+            
+            lastRect = { top: rect.top, left: rect.left, width: rect.width, height: rect.height };
+            lastScroll = { x: scrollX, y: scrollY };
+            lastTargetVisible = isTargetVisible;
+            
+            updatePosition();
+        }
+        positionLoopId = requestAnimationFrame(checkPosition);
+    };
+    if (positionLoopId) {
+        cancelAnimationFrame(positionLoopId);
+    }
+    positionLoopId = requestAnimationFrame(checkPosition);
 
     currentIcon.onmouseover = () => {
-        visualIcon.style.opacity = '1';
-        visualIcon.style.transform = 'scale(1)';
+        currentIcon._mtrHovered = true;
+        applyIconState(true);
+        updatePosition();
     };
     
     currentIcon.onmouseout = () => {
+        currentIcon._mtrHovered = false;
         if (!currentPopup) {
-            visualIcon.style.opacity = '0.85';
-            visualIcon.style.transform = 'scale(0.8)';
+            applyIconState(false);
+            updatePosition();
         }
     };
 
@@ -1512,7 +2002,7 @@ function showFloatingIcon(target, history) {
                 const freshHistory = result[storageKey] || [];
                 const inputId = getContainerIdentifier(target);
                 const fieldHistory = freshHistory.filter(h => h && h.path === path && h.inputId === inputId && h.sessionId === _mtrSessionId);
-                showRecoveryPopup(target, fieldHistory, rect);
+                showRecoveryPopup(target, fieldHistory, target.getBoundingClientRect());
             });
         } catch (err) {
             if (err.message && err.message.includes('Extension context invalidated')) return;
@@ -1617,10 +2107,8 @@ function showRecoveryPopup(target, history, rect) {
     currentPopup.setAttribute('role', 'dialog');
     currentPopup.setAttribute('aria-label', 'Recovered text entries');
 
-    history.forEach(item => {
+    if (history.length === 0) {
         const entry = document.createElement('div');
-        const timeStr = new Date(item.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
-        const dateStr = new Date(item.timestamp).toLocaleDateString([], {month: 'short', day: 'numeric'});
         
         const headerDiv = document.createElement('div');
         headerDiv.style.cssText = 'display: flex !important; justify-content: space-between !important; align-items: center !important; margin: 0 0 6px 0 !important; padding: 0 !important; background: transparent !important; border: none !important; width: 100% !important; box-sizing: border-box !important;';
@@ -1629,16 +2117,11 @@ function showRecoveryPopup(target, history, rect) {
         titleSpan.style.cssText = `font-size: 10px !important; font-weight: 700 !important; color: ${theme.accent} !important; text-transform: uppercase !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important;`;
         titleSpan.textContent = 'Mitraphix Recovery';
         
-        const timeSpan = document.createElement('span');
-        timeSpan.style.cssText = `font-size: 10px !important; color: ${theme.textMuted} !important; font-weight: 500 !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important;`;
-        timeSpan.textContent = `${dateStr}, ${timeStr}`;
-        
         headerDiv.appendChild(titleSpan);
-        headerDiv.appendChild(timeSpan);
         
         const textDiv = document.createElement('div');
-        textDiv.style.cssText = `font-size: 12px !important; color: ${theme.textMain} !important; line-height: 1.4 !important; white-space: pre-wrap !important; word-break: break-word !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important; text-align: left !important; box-sizing: border-box !important;`;
-        textDiv.textContent = item.text;
+        textDiv.style.cssText = `font-size: 12px !important; color: ${theme.textMuted} !important; line-height: 1.4 !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important; text-align: left !important; box-sizing: border-box !important;`;
+        textDiv.textContent = 'No backups found yet. Your typed text will be saved here automatically as you type.';
         
         entry.appendChild(headerDiv);
         entry.appendChild(textDiv);
@@ -1646,39 +2129,75 @@ function showRecoveryPopup(target, history, rect) {
         entry.style.cssText = `
             display: block !important; box-sizing: border-box !important; width: auto !important; height: auto !important;
             background: ${theme.entryBg} !important; border: 1px solid ${theme.border} !important; border-radius: 6px !important;
-            padding: 10px !important; margin: 0 0 8px 0 !important; cursor: pointer !important; text-align: left !important;
-            transition: all 0.2s ease !important; box-shadow: ${theme.entryShadow} !important;
+            padding: 10px !important; margin: 0 !important; text-align: left !important;
+            box-shadow: ${theme.entryShadow} !important;
         `;
         
-        entry.setAttribute('role', 'button');
-        entry.setAttribute('tabindex', '0');
-        entry.setAttribute('aria-label', `Recover text from ${dateStr} at ${timeStr}: ${item.text.slice(0, 50)}`);
-        
-        entry.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                entry.click();
-            }
-        });
-        
-        entry.onmouseover = () => {
-            entry.style.borderColor = theme.entryHoverBorder;
-            entry.style.transform = 'translateY(-1px)';
-            entry.style.boxShadow = theme.entryHoverShadow;
-        };
-        entry.onmouseout = () => {
-            entry.style.borderColor = theme.border;
-            entry.style.transform = 'none';
-            entry.style.boxShadow = theme.entryShadow;
-        };
-
-        entry.addEventListener('click', () => {
-            restoreText(target, item.text);
-            removeRecoveryUI();
-        });
-
         currentPopup.appendChild(entry);
-    });
+    } else {
+        history.forEach(item => {
+            const entry = document.createElement('div');
+            const timeStr = new Date(item.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
+            const dateStr = new Date(item.timestamp).toLocaleDateString([], {month: 'short', day: 'numeric'});
+            
+            const headerDiv = document.createElement('div');
+            headerDiv.style.cssText = 'display: flex !important; justify-content: space-between !important; align-items: center !important; margin: 0 0 6px 0 !important; padding: 0 !important; background: transparent !important; border: none !important; width: 100% !important; box-sizing: border-box !important;';
+            
+            const titleSpan = document.createElement('span');
+            titleSpan.style.cssText = `font-size: 10px !important; font-weight: 700 !important; color: ${theme.accent} !important; text-transform: uppercase !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important;`;
+            titleSpan.textContent = 'Mitraphix Recovery';
+            
+            const timeSpan = document.createElement('span');
+            timeSpan.style.cssText = `font-size: 10px !important; color: ${theme.textMuted} !important; font-weight: 500 !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important;`;
+            timeSpan.textContent = `${dateStr}, ${timeStr}`;
+            
+            headerDiv.appendChild(titleSpan);
+            headerDiv.appendChild(timeSpan);
+            
+            const textDiv = document.createElement('div');
+            textDiv.style.cssText = `font-size: 12px !important; color: ${theme.textMain} !important; line-height: 1.4 !important; white-space: pre-wrap !important; word-break: break-word !important; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important; margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important; text-align: left !important; box-sizing: border-box !important;`;
+            textDiv.textContent = item.text;
+            
+            entry.appendChild(headerDiv);
+            entry.appendChild(textDiv);
+            
+            entry.style.cssText = `
+                display: block !important; box-sizing: border-box !important; width: auto !important; height: auto !important;
+                background: ${theme.entryBg} !important; border: 1px solid ${theme.border} !important; border-radius: 6px !important;
+                padding: 10px !important; margin: 0 0 8px 0 !important; cursor: pointer !important; text-align: left !important;
+                transition: all 0.2s ease !important; box-shadow: ${theme.entryShadow} !important;
+            `;
+            
+            entry.setAttribute('role', 'button');
+            entry.setAttribute('tabindex', '0');
+            entry.setAttribute('aria-label', `Recover text from ${dateStr} at ${timeStr}: ${item.text.slice(0, 50)}`);
+            
+            entry.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    entry.click();
+                }
+            });
+            
+            entry.onmouseover = () => {
+                entry.style.borderColor = theme.entryHoverBorder;
+                entry.style.transform = 'translateY(-1px)';
+                entry.style.boxShadow = theme.entryHoverShadow;
+            };
+            entry.onmouseout = () => {
+                entry.style.borderColor = theme.border;
+                entry.style.transform = 'none';
+                entry.style.boxShadow = theme.entryShadow;
+            };
+
+            entry.addEventListener('click', () => {
+                restoreText(target, item.text);
+                removeRecoveryUI();
+            });
+
+            currentPopup.appendChild(entry);
+        });
+    }
 
     const shadow = getOrCreateUiContainer();
     shadow.appendChild(currentPopup);
@@ -1773,7 +2292,29 @@ function removeRecoveryUI() {
         currentIconObserver.disconnect();
         currentIconObserver = null;
     }
-    if (currentIcon) { currentIcon.remove(); currentIcon = null; }
+    if (positionLoopId) {
+        cancelAnimationFrame(positionLoopId);
+        positionLoopId = null;
+    }
+    if (currentIcon) {
+        if (currentIcon._mtrResizeObserver) {
+            try {
+                currentIcon._mtrResizeObserver.disconnect();
+            } catch (_) {}
+            currentIcon._mtrResizeObserver = null;
+        }
+        
+        const target = currentIcon._mtrTarget;
+        try {
+            if (target && target.isConnected && target.dataset.mtrOriginalPaddingRight !== undefined) {
+                target.style.setProperty('padding-right', target.dataset.mtrOriginalPaddingRight);
+                delete target.dataset.mtrOriginalPaddingRight;
+            }
+        } catch (_) {}
+        
+        currentIcon.remove();
+        currentIcon = null;
+    }
     if (currentPopup) { currentPopup.remove(); currentPopup = null; }
 }
 
@@ -1820,17 +2361,6 @@ function handleMtrMessage(request, sender, sendResponse) {
     }
 }
 chrome.runtime.onMessage.addListener(handleMtrMessage);
-document.addEventListener('mtr-shadow-attached', handleMtrShadowAttached, true);
-
-function handleMtrShadowAttached(e) {
-    if (!isContextValid()) return;
-    try {
-        const host = e.target;
-        if (host && host.shadowRoot) {
-            attachShadowListeners(host.shadowRoot);
-        }
-    } catch (_) {}
-}
 
 function handleMtrVisibilityChange() {
     if (!isContextValid()) return;
@@ -1854,7 +2384,16 @@ document.addEventListener('visibilitychange', handleMtrVisibilityChange);
 
 function handleMtrWindowBlur() {
     if (!isContextValid()) return;
-    removeRecoveryUI();
+    if (currentPopup) {
+        currentPopup.remove();
+        currentPopup = null;
+        if (currentIcon) {
+            currentIcon.style.display = 'flex';
+            if (typeof currentIcon._mtrUpdatePosition === 'function') {
+                currentIcon._mtrUpdatePosition();
+            }
+        }
+    }
 }
 window.addEventListener('blur', handleMtrWindowBlur);
 

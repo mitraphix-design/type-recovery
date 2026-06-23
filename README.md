@@ -2,6 +2,8 @@
 
 [![GitLab Release](https://img.shields.io/badge/Download-GitLab_Release-orange?style=for-the-badge&logo=gitlab&logoColor=white)](https://gitlab.com/mitraphix/type-recovery/-/releases)
 
+![Mitraphix Type Recovery Screenshot](screenshot.png)
+
 **Mitraphix Type Recovery** is a superhuman, heuristic-driven Chrome Extension designed to natively save, protect, and seamlessly restore heavily typed text across the internet. Built with rigorous mathematical arrays and structural DOM constraints, the extension acts as a universal safety net against sudden browser crashes, accidental tab closures, and unsubmitted form data.
 
 ## 🚀 Core Features & Architecture
@@ -53,10 +55,34 @@ Mitraphix v1.2.1 introduces professional-grade stability optimizations and full 
 - **Strict Keyboard Focus Trapping:** Prevents keyboard focus from escaping active confirmation dialogs or the popup's edit modal.
 - **Keyboard Context Focus Restoration:** Automatically returns keyboard focus back to the triggering buttons upon closing the edit modal or confirmation dialog overlays.
 - **WeakRef Tracking Array Memory Leak Prevention:** Runs background garbage collection sweeps every 30 seconds to purge dead element references from tracking arrays on long-lived Single Page Application (SPA) pages.
-
 ### 🔒 Tab-Level Isolation (v1.2.2)
 Mitraphix v1.2.2 introduces robust multi-tab isolation to prevent cross-tab history leakage:
 - **Raw Tab ID Path Appending:** Appends the browser tab's raw numeric ID directly to the pathname (e.g., `/app/401268865`), automatically isolating typing histories per tab in local storage and preventing history merging on identical generic landing URLs (like Gemini's `/app`, ChatGPT's `/`, or Claude's `/new`). This allows you to easily recognize and distinguish separate tab entries directly from the saved URLs in the dashboard popup.
+
+### 🎨 Premium Widget Spacing & Alignment (v1.2.3)
+Mitraphix v1.2.3 aligns the floating icon and dot-mode behavior to premium third-party widget standards and introduces robust anti-bot bypass capabilities:
+- **Always Visible on Focus**: The floating recovery icon appears immediately on focus and remains persistently visible when the input field loses focus, window blurs, or when clicking outside. Clicking outside only closes the history popup list, rather than hiding the icon.
+- **Vicinity Center Alignment**: Dynamically traverses shadow DOM roots to detect neighboring widgets (like Quillbot's follow-widget, Grammarly, or LanguageTool) and aligns the vertical center axis of our icon with their center point on a single horizontal plane.
+- **Expanded Dot Spacing Gap**: Widened the horizontal spacing gap between the shrunken dot states of neighboring widgets to a clear **26px gap** (by shifting the offset boundary calculation to `rect.left - 26`) to avoid overlapping.
+- **Dynamic Text Overlap Protection**: Automatically sets the input field's `padding-right` based on the active widget shift (`Math.max(38, 38 + grammarOffset)`), protecting against infinite layout resize loops and restoring original padding on UI removal.
+- **Instant Empty Text Expansion**: Bypasses the 1-second typing debounce delay when the field is cleared to zero characters, instantly expanding the shrunken dot back to its full logo state.
+- **Zero-Width Character Filter**: Filters out hidden/zero-width formatting characters (`\u200B-\u200D\uFEFF`) commonly inserted by rich editors (like Google Gemini) before calculating text length, preventing the icon from staying stuck in shrunken dot mode when the textbox is visually empty.
+- **Decoupled Dot Mode from Size/Height**: The widget remains in its premium full logo state when idle (not typing) on all input sizes (including Gemini's single-line prompt, height `~36px`), only shrinking to a dot during active typing.
+- **Undetectable Anti-Bot Bypass (Cloudflare Turnstile)**: Leverages manifest-level script exclusions on known captcha frames (`challenges.cloudflare.com`, etc.) to prevent background content execution inside security frames.
+- **Settings UI Simplification**: Removed non-functional placeholders ("Cloud Sync" and "Clipboard History") from the settings page, aligning the dashboard 100% to fully operational features.
+
+### 🛡️ Excluded Sites UX Clarification & Defaults (v1.2.4)
+Mitraphix v1.2.4 simplifies and enhances the Excluded Sites configuration:
+- **Exclusion List Renaming:** Renamed the options tab to "Excluded Sites" to represent its true purpose (an exclusion/blacklist list).
+- **Default Safety Pre-population:** Pre-populated the list by default with critical payment and credentials services (`paypal.com`, `stripe.com`, `1password.com`, `bitwarden.com`) to protect user data out-of-the-box.
+- **Reset to Defaults Option:** Added a "Reset Defaults" button in the options page to restore default safety exclusions instantly in case they are cleared by accident.
+- **Clarified Auto-Saving:** Added explicit visual hints stating that settings are saved automatically when values are changed or when navigating away.
+
+### 🔒 100% Invisible Native Shadow DOM Access (v1.2.5)
+Mitraphix v1.2.5 completely resolves Cloudflare Turnstile blocks by utilizing standard, isolated MV3 APIs:
+- **Zero DOM Monkey-Patching / Hooks**: Completely removed `mainworld.js` and all page-level prototype overrides (`attachShadow`, `Function.prototype.toString`). The page context is left 100% untouched and native, meaning security/anti-bot scripts (like Cloudflare Turnstile) detect absolutely zero anomalies and verify instantly.
+- **Native Extension Privilege API**: Upgraded `content.js` to traverse both open and closed shadow DOMs using the high-privilege `chrome.dom.openOrClosedShadowRoot` browser extension API.
+- **Isolated Recursive Target Resolution**: Enhanced target resolution to dynamically search nested active elements recursively within the content script's private execution environment, keeping operations entirely invisible to the page's scripts.
 
 ---
 

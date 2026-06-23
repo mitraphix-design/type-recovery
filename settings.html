@@ -265,7 +265,7 @@
       <div class="brand-icon"><img src="icon.png" alt="Mitraphix"></div>
       <div class="header-text">
         <h2>Settings</h2>
-        <p>Mitraphix Type Recovery <span class="version">v1.2.2</span></p>
+        <p>Mitraphix Type Recovery <span class="version">v1.2.5</span></p>
       </div>
     </div>
   </div>
@@ -273,7 +273,7 @@
   <div class="tabs" role="tablist">
     <button class="tab active" data-target="general" id="tab-general" role="tab" aria-selected="true" aria-controls="pane-general">General</button>
     <button class="tab" data-target="storage" id="tab-storage" role="tab" aria-selected="false" aria-controls="pane-storage">Storage</button>
-    <button class="tab" data-target="sites" id="tab-sites" role="tab" aria-selected="false" aria-controls="pane-sites">Sites</button>
+    <button class="tab" data-target="sites" id="tab-sites" role="tab" aria-selected="false" aria-controls="pane-sites">Excluded Sites</button>
     <button class="tab" data-target="backup" id="tab-backup" role="tab" aria-selected="false" aria-controls="pane-backup">Backup</button>
   </div>
   
@@ -288,10 +288,7 @@
         <span class="row-label">Auto-save</span>
         <label class="toggle"><input type="checkbox" id="settingEnabled" checked><span class="toggle-slider"></span></label>
       </div>
-      <div class="row" style="opacity: 0.6;">
-        <span class="row-label">Clipboard History <span style="font-size: 11px; font-weight: normal; color: var(--text-muted);">(Coming soon)</span></span>
-        <label class="toggle"><input type="checkbox" id="settingClipboard" disabled><span class="toggle-slider"></span></label>
-      </div>
+
       <div class="row">
         <div>
           <div class="row-label" style="margin-bottom: 0;">Keyboard Shortcut</div>
@@ -328,15 +325,16 @@
           <input type="number" id="settingDebounce" value="1000" min="500" max="5000" step="100">
         </div>
       </div>
-      <div class="row" style="opacity: 0.6;">
-        <span class="row-label">Cloud Sync <span style="font-size: 11px; font-weight: normal; color: var(--text-muted);">(Coming soon)</span></span>
-        <label class="toggle"><input type="checkbox" id="settingSync" disabled><span class="toggle-slider"></span></label>
-      </div>
+
     </div>
     
     <div class="pane" id="pane-sites" role="tabpanel" aria-labelledby="tab-sites">
-      <textarea id="settingBlacklist" placeholder="bank.com&#10;gmail.com&#10;paypal.com"></textarea>
+      <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 12px; line-height: 1.5;">
+        Enter domain names (one per line) to exclude them from recovery. Mitraphix Type Recovery will not save text or display the recovery button on these websites. <span style="font-style: italic; opacity: 0.8;">(Changes are saved automatically)</span>
+      </p>
+      <textarea id="settingBlacklist" placeholder="example.com&#10;mybank.com&#10;private-domain.org">paypal.com&#10;stripe.com&#10;1password.com&#10;bitwarden.com</textarea>
       <div class="btns">
+        <button class="btn" id="btnResetBlacklist">Reset Defaults</button>
         <button class="btn btn-danger" id="btnClearBlacklist">Clear All</button>
       </div>
     </div>

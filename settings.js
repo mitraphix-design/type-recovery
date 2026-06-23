@@ -1,6 +1,6 @@
 /**
  * Mitraphix Type Recovery — settings.js
- * Version: 1.2.1
+ * Version: 1.2.5
  * Handles settings, statistics, and data management
  */
 
@@ -18,7 +18,7 @@
     historyLimit: 10,
     debounce: 1000,
     syncEnabled: false,
-    blacklist: []
+    blacklist: ['paypal.com', 'stripe.com', '1password.com', 'bitwarden.com']
   };
 
   function isExtensionAlive() {
@@ -53,12 +53,10 @@
       const settings = { ...DEFAULT_SETTINGS, ...result[SETTINGS_KEY] };
       
       document.getElementById('settingEnabled').checked = settings.enabled;
-      document.getElementById('settingClipboard').checked = settings.clipboard;
       document.getElementById('settingShortcut').checked = settings.shortcut;
       document.getElementById('settingCleanup').value = settings.cleanupDays;
       document.getElementById('settingHistoryLimit').value = settings.historyLimit;
       document.getElementById('settingDebounce').value = settings.debounce;
-      document.getElementById('settingSync').checked = settings.syncEnabled;
       document.getElementById('settingBlacklist').value = settings.blacklist.join('\n');
     });
   }
@@ -125,12 +123,12 @@
 
     return {
       enabled: document.getElementById('settingEnabled').checked,
-      clipboard: document.getElementById('settingClipboard').checked,
+      clipboard: false,
       shortcut: document.getElementById('settingShortcut').checked,
       cleanupDays: cleanupDays,
       historyLimit: historyLimit,
       debounce: debounce,
-      syncEnabled: document.getElementById('settingSync').checked,
+      syncEnabled: false,
       blacklist: document.getElementById('settingBlacklist').value
         .split('\n')
         .map(s => {
@@ -533,12 +531,21 @@
     });
 
 
+    document.getElementById('btnResetBlacklist').addEventListener('click', () => {
+      const defaultSites = ['paypal.com', 'stripe.com', '1password.com', 'bitwarden.com'];
+      document.getElementById('settingBlacklist').value = defaultSites.join('\n');
+      const settings = getCurrentSettings();
+      settings.blacklist = defaultSites;
+      saveSettings(settings);
+      showToast('Excluded sites reset to defaults');
+    });
+
     document.getElementById('btnClearBlacklist').addEventListener('click', () => {
       document.getElementById('settingBlacklist').value = '';
       const settings = getCurrentSettings();
       settings.blacklist = [];
       saveSettings(settings);
-      showToast('Blacklist cleared');
+      showToast('Excluded sites list cleared');
     });
 
     if (chrome.commands) {
