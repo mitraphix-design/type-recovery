@@ -2,6 +2,14 @@
 
 [![GitLab Release](https://img.shields.io/badge/Download-GitLab_Release-orange?style=for-the-badge&logo=gitlab&logoColor=white)](https://gitlab.com/mitraphix/type-recovery/-/releases)
 
+## 🎬 Video Demonstration
+
+[![Mitraphix Type Recovery Video Demonstration](https://img.youtube.com/vi/kzDtA988xDA/hqdefault.jpg)](https://youtu.be/kzDtA988xDA)
+
+Click the thumbnail above to watch the demonstration on YouTube.
+
+## 🖥️ Interface Preview
+
 ![Mitraphix Type Recovery Screenshot](screenshot.png)
 
 **Mitraphix Type Recovery** is a superhuman, heuristic-driven Chrome Extension designed to natively save, protect, and seamlessly restore heavily typed text across the internet. Built with rigorous mathematical arrays and structural DOM constraints, the extension acts as a universal safety net against sudden browser crashes, accidental tab closures, and unsubmitted form data.
